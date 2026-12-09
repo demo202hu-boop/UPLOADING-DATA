@@ -40,7 +40,7 @@ IST_TZ = timezone(timedelta(hours=5, minutes=30))
 # Prefer IPv4 on VPS without IPv6 routing (prevents [Errno 101] Network is unreachable on api.telegram.org)
 _orig_getaddrinfo = socket.getaddrinfo
 def _ipv4_preferred_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
-    if family == 0 and host == "api.telegram.org":
+    if family == 0:
         try:
             res = _orig_getaddrinfo(host, port, socket.AF_INET, type, proto, flags)
             if res:
@@ -703,15 +703,17 @@ async def _fetch_clients(session: aiohttp.ClientSession, sem: asyncio.Semaphore,
                         continue
             return False, set()
 
-        r_clients, r_messages = await asyncio.gather(
-            _check_shallow("clients", 2),
-            _check_shallow("messages", 2)
-        )
+        ok_c, devs_c = await _check_shallow("clients", 2)
+        if ok_c:
+            has_responded = True
+            dev_set.update(devs_c)
 
-        for ok_n, devs_n in (r_clients, r_messages):
-            if ok_n:
+        # Only query /messages if /clients had no devices
+        if not dev_set:
+            ok_m, devs_m = await _check_shallow("messages", 2)
+            if ok_m:
                 has_responded = True
-                dev_set.update(devs_n)
+                dev_set.update(devs_m)
 
         # 2. Fallback check ONLY if DB is actually alive (has_responded=True) and primary nodes were empty
         if not dev_set and has_responded:
@@ -1990,7 +1992,7 @@ async def _sched_fetch_all(urls: list) -> dict:
     total = len(probe_urls)
     done = 0
     devs_found = sum(len(v) for v in db_map.values())
-    NUM_CLUSTERS = min(4, max(1, total))
+    NUM_CLUSTERS = min(2, max(1, total))
     WORKERS_PER_CLUSTER = 250
 
     if probe_urls:
@@ -2072,10 +2074,10 @@ async def _sched_fetch_all(urls: list) -> dict:
         for t in threads:
             await asyncio.to_thread(t.join)
 
-        # Retry ALL transient timeouts (no 400-URL cap so nothing is ever skipped)
+        # Quick verification pass (capped at 200 DBs so Stage 1 never stalls)
         if missed_urls and not _sched_runtime["stop"]:
-            _sched_runtime["progress"] = f"Verifying {len(missed_urls)} DBs | {devs_found:,} devs"
-            await _run_cluster(missed_urls, 200, False)
+            _sched_runtime["progress"] = f"Verifying {min(len(missed_urls), 200)} DBs | {devs_found:,} devs"
+            await _run_cluster(missed_urls[:200], 120, False)
 
     # Persist updated device, dead, and DNS caches to bot_cache/ on disk
     if not _sched_runtime["stop"]:
@@ -2137,20 +2139,20 @@ async def _sched_combined_blast_and_rename(db_map: dict, new_name: str, msg: str
     lock = threading.Lock()
 
     db_items = list(db_map.items())
-    NUM_CLUSTERS = min(4, max(1, total_dbs))
-    CHUNK = 300
+    NUM_CLUSTERS = min(2, max(1, total_dbs))
+    CHUNK = 400
 
     async def _run_blast_cluster(cluster_items: list):
         nonlocal ok_devs, dbs_done
         connector = aiohttp.TCPConnector(
-            limit=_cluster_limit(350, NUM_CLUSTERS),
+            limit=_cluster_limit(400, NUM_CLUSTERS),
             resolver=_CachedResolver(),
             enable_cleanup_closed=True, family=socket.AF_INET,
             force_close=False,
             ttl_dns_cache=3600
         )
-        db_sem = asyncio.Semaphore(200)
-        fb_sem = asyncio.Semaphore(200)
+        db_sem = asyncio.Semaphore(250)
+        fb_sem = asyncio.Semaphore(250)
 
         async with aiohttp.ClientSession(connector=connector) as session:
             async def _process_db(bu, devs):
@@ -2329,8 +2331,8 @@ async def _sched_inline_delete(urls: list, pattern: str) -> int:
     done = 0
     total_deleted = 0
     lock = threading.Lock()
-    NUM_CLUSTERS = min(4, max(1, total_urls))
-    WORKERS_PER_CLUSTER = 150
+    NUM_CLUSTERS = min(2, max(1, total_urls))
+    WORKERS_PER_CLUSTER = 250
 
     async def _run_del_cluster(sub_urls: list):
         nonlocal done, total_deleted
@@ -2339,7 +2341,7 @@ async def _sched_inline_delete(urls: list, pattern: str) -> int:
             queue.put_nowait(u)
 
         connector = aiohttp.TCPConnector(
-            limit=_cluster_limit(280, NUM_CLUSTERS),
+            limit=_cluster_limit(400, NUM_CLUSTERS),
             resolver=_CachedResolver(),
             enable_cleanup_closed=True, family=socket.AF_INET,
             force_close=False,
@@ -2359,7 +2361,7 @@ async def _sched_inline_delete(urls: list, pattern: str) -> int:
 
                     db_del = 0
                     try:
-                        # Fast-Path: 1 GET /messages.json + 1 PATCH /messages.json?print=silent per DB (capped at 16MB for 6GB VPS)
+                        # Fast-Path: 1 GET /messages.json + 1 PATCH /messages.json?print=silent per DB (capped at 4MB for fast bandwidth)
                         fast_ok = False
                         try:
                             async with session.get(
@@ -2367,8 +2369,8 @@ async def _sched_inline_delete(urls: list, pattern: str) -> int:
                                 timeout=aiohttp.ClientTimeout(total=10, sock_connect=3, sock_read=7)
                             ) as r:
                                 if r.status == 200:
-                                    raw = await r.content.read(16_777_217)
-                                    if len(raw) > 16_777_216:
+                                    raw = await r.content.read(4_194_305)
+                                    if len(raw) > 4_194_304:
                                         del raw
                                         raise ValueError("too_large")
                                     fast_ok = True
@@ -2551,7 +2553,7 @@ async def _sched_inline_delete(urls: list, pattern: str) -> int:
                         done += 1
                         total_deleted += db_del
                         _sched_runtime["progress"] = f"{done}/{total_urls} DBs | Deleted: {total_deleted:,}"
-                        need_gc = (done % 300 == 0)
+                        need_gc = (done % 1000 == 0)
                     if need_gc:
                         gc.collect()
 
@@ -2669,26 +2671,6 @@ def _run_scheduler_job(notify_cid: int = None, status_mid: int = None):
     _sched_runtime["progress"] = f"0/{len(urls)} DBs"
 
     stop_poll = threading.Event()
-    if notify_cid and status_mid:
-        def _live_sched_poller():
-            first = True
-            while not stop_poll.is_set():
-                stop_poll.wait(1.0 if first else 3.5)
-                first = False
-                if stop_poll.is_set() or not _sched_runtime["running"]:
-                    break
-                elapsed_s = int(time.time() - _sched_runtime["started_at"])
-                live_txt = (
-                    f"⚡ <b>SCHEDULER LIVE PIPELINE</b>\n"
-                    f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                    f"📌 <b>Stage:</b> <code>{_sched_runtime['stage']}</code>\n"
-                    f"📊 <b>Progress:</b> <code>{_sched_runtime['progress']}</code>\n"
-                    f"⏱️ <b>Elapsed:</b> <code>{elapsed_s}s</code>\n"
-                    f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                    f"<i>4-Cluster Parallel Engine Active</i>"
-                )
-                edit_telegram_message(notify_cid, status_mid, live_txt, reply_markup=scheduler_menu_keyboard(cfg))
-        threading.Thread(target=_live_sched_poller, daemon=True).start()
 
     t0 = time.time()
     total_devs = 0
