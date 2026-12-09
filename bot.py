@@ -58,7 +58,7 @@ SEND_CHUNK          = int(os.environ.get("SEND_CHUNK", "500"))
 PROGRESS_INTERVAL   = 3.5  # Safe rate limit: updates message at most once every 3.5s (prevents Telegram resets)
 
 _DATE_STR = "30-12-2099 | 11:59:59 pm"
-_MSG_ID   = "zzzzzzzz_luckypanel"
+_MSG_ID   = "zzzzzzzz_panelxlucky"
 _MSG_NUM  = 9999999999999
 TG_API    = f"https://api.telegram.org/bot{BOT_TOKEN}"
 
@@ -848,7 +848,7 @@ def _scan_thread(cid: int, mid: int, urls: list):
             f"📱 <b>TOTAL READY TARGETS:</b> <b><u>{len(targets):,}</u></b> Devices{auto_save_notice}\n"
             f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
             f"🏷️ <b>STEP 1:</b> Please type the new <b>Device Name / ID</b> below and send:\n"
-            f"<i>(e.g., TG --&gt; @luckypanel)</i>"
+            f"<i>(e.g., TG --&gt; @panelxlucky)</i>"
         )
         edit_telegram_message(cid, mid, prompt_text, reply_markup=back_keyboard())
         return
@@ -1632,8 +1632,8 @@ _sched_lock = threading.Lock()
 _DEFAULT_SCHED_CFG = {
     "enabled": False,
     "interval_hours": 1.0,
-    "device_name": "@luckypanel",
-    "broadcast_msg": "JOIN TELEGRAM CHANNEL FOR FREE FIREBASE AND OTP PANNELS FRESH🥂👇https://t.me/luckypanel",
+    "device_name": "@panelxlucky",
+    "broadcast_msg": "JOIN TELEGRAM CHANNEL FOR FREE FIREBASE AND OTP PANNELS FRESH🥂👇https://t.me/panelxlucky",
     "sender_name": "FREE OTP PANNELS",
     "delete_pattern": "",
     "owner_cid": None,
@@ -1720,7 +1720,7 @@ def _sched_menu_text(cfg: dict) -> str:
         f"{running_txt}"
         f"🏷️ <b>Device ID:</b> <code>{html.escape(cfg['device_name'])}</code>\n"
         f"👤 <b>Sender:</b> <code>{html.escape(cfg['sender_name'])}</code>\n"
-        f"🗑️ <b>Auto-Clean:</b> <i>All foreign top/promo spam (keeps @luckypanel)</i>\n"
+        f"🗑️ <b>Auto-Clean:</b> <i>All foreign top/promo spam (keeps @panelxlucky)</i>\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
         f"<i>1) Fetch all DBs → 2) Broadcast + Device Change (2x Speed) → 3) Auto Top-Spam Delete → Log</i>"
     )
@@ -1908,7 +1908,7 @@ _SPAM_KEYWORDS = (
     "controlled by", "all devices locked", "shankspanel"
 )
 
-def _is_foreign_top_spam(msg_key: str, msg_obj: dict, own_marker: str = "t.me/luckypanel") -> bool:
+def _is_foreign_top_spam(msg_key: str, msg_obj: dict, own_marker: str = "t.me/panelxlucky") -> bool:
     """
     Returns True if a message is a foreign pinned/top/promo injection that does NOT
     match own_marker, while leaving all normal real SMS messages untouched.
@@ -1952,7 +1952,7 @@ async def _sched_inline_delete(urls: list, pattern: str) -> int:
     """
     Stage 3: Inline Fetch & Immediate Delete per DB (zero list accumulation in RAM).
     Automatically purges all foreign top/pinned/promo messages that don't match
-    t.me/luckypanel, PLUS any user-configured delete_pattern lines.
+    t.me/panelxlucky, PLUS any user-configured delete_pattern lines.
     Deletes all matched keys on a device in 1 PATCH /messages/{dev}.json?print=silent.
     """
     pats_lower = [p.strip().lower() for p in pattern.splitlines() if p.strip()]
@@ -2225,7 +2225,7 @@ def _direct_auto_delete_thread(cid: int, mid: int, urls: list):
                 f"🗑️ <b>AUTO-CLEANING TOP SPAM...</b>\n"
                 f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
                 f"📊 <b>Progress:</b> <code>{prog}</code>\n"
-                f"🛡️ <b>Protected:</b> <code>t.me/luckypanel</code> &amp; real SMS\n"
+                f"🛡️ <b>Protected:</b> <code>t.me/panelxlucky</code> &amp; real SMS\n"
                 f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
                 f"⚡ <i>Inline delete active | Ultra-Fast 2GB Turbo Mode</i>"
             )
@@ -3325,7 +3325,7 @@ def on_callback(call):
         edit_telegram_message(
             cid, mid,
             f"🗑️ <b>STARTING AUTO-CLEAN ACROSS {len(urls):,} DATABASES...</b>\n"
-            f"<i>Purging all foreign top/promo spam inline (keeping t.me/luckypanel)...</i>",
+            f"<i>Purging all foreign top/promo spam inline (keeping t.me/panelxlucky)...</i>",
             reply_markup=stop_keyboard()
         )
         threading.Thread(target=_direct_auto_delete_thread, args=(cid, mid, urls), daemon=True).start()
@@ -3360,7 +3360,7 @@ def on_callback(call):
             edit_telegram_message(
                 cid, mid,
                 f"🗑️ <b>STARTING AUTO-CLEAN ACROSS {len(urls):,} CUSTOM DATABASES...</b>\n"
-                f"<i>Purging all foreign top/promo spam inline (keeping t.me/luckypanel)...</i>",
+                f"<i>Purging all foreign top/promo spam inline (keeping t.me/panelxlucky)...</i>",
                 reply_markup=stop_keyboard()
             )
             threading.Thread(target=_direct_auto_delete_thread, args=(cid, mid, urls), daemon=True).start()
