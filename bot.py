@@ -1256,62 +1256,69 @@ async def _execute_broadcast(cid: int, state: dict):
         by_db.setdefault(bu, []).append(did)
 
     connector = aiohttp.TCPConnector(
-        limit=_safe_limit(800),
+        limit=_safe_limit(500),
         resolver=_CachedResolver(),
         enable_cleanup_closed=True, family=socket.AF_INET,
         force_close=False,
-        ttl_dns_cache=300
+        ttl_dns_cache=3600
     )
-    send_sem = asyncio.Semaphore(600)
-    fb_sem = asyncio.Semaphore(600)
+    send_sem = asyncio.Semaphore(120)
+    fb_sem = asyncio.Semaphore(400)
+    state_lock = asyncio.Lock()
+    failed_devs = []
 
-    async def _blast_db(session, bu: str, devs: list):
+    chunks = [
+        (bu, devs[i:i + 500])
+        for bu, devs in by_db.items()
+        for i in range(0, len(devs), 500)
+    ]
+
+    async def _blast_chunk(session, bu: str, chunk: list):
         if state.get("stop"):
             return
-        for i in range(0, len(devs), 500):
-            if state.get("stop"):
-                return
-            chunk = devs[i:i + 500]
-            patch_body = {f"{did}/{_MSG_ID}": msg_payload for did in chunk}
-            ok = False
-            async with send_sem:
-                for _att in range(2):
-                    if state.get("stop"):
-                        return
-                    try:
-                        async with session.patch(
-                            f"{bu}/messages.json?print=silent",
-                            json=patch_body,
-                            timeout=aiohttp.ClientTimeout(total=20, sock_connect=5, sock_read=12),
-                        ) as r:
-                            st = r.status
-                            await r.read()
-                            if st in (200, 204):
-                                ok = True
-                                break
-                            if st == 429:
-                                await asyncio.sleep(0.3)
-                                continue
+        patch_body = {f"{did}/{_MSG_ID}": msg_payload for did in chunk}
+        ok = False
+        async with send_sem:
+            for _att in range(2):
+                if state.get("stop"):
+                    return
+                try:
+                    async with session.patch(
+                        f"{bu}/messages.json?print=silent",
+                        json=patch_body,
+                        timeout=aiohttp.ClientTimeout(total=12, sock_connect=3, sock_read=8),
+                    ) as r:
+                        st = r.status
+                        await r.read()
+                        if st in (200, 204):
+                            ok = True
                             break
-                    except Exception:
-                        if _att == 0:
-                            await asyncio.sleep(0.15)
+                        if st == 429:
+                            await asyncio.sleep(0.3)
                             continue
-            if ok:
+                        break
+                except Exception:
+                    if _att == 0:
+                        await asyncio.sleep(0.15)
+                        continue
+        if ok:
+            async with state_lock:
                 state["success"] += len(chunk)
-            else:
-                res = await asyncio.gather(
-                    *(_push_message(session, fb_sem, bu, did, message, sender) for did in chunk),
-                    return_exceptions=True
-                )
-                for r_ok in res:
-                    if r_ok is True:
-                        state["success"] += 1
-                    else:
-                        state["failed"] += 1
+        else:
+            res = await asyncio.gather(
+                *(_push_message(session, fb_sem, bu, did, message, sender) for did in chunk),
+                return_exceptions=True
+            )
+            ok_n = sum(1 for x in res if x is True)
+            f_list = [(bu, did) for did, x in zip(chunk, res) if x is not True]
+            async with state_lock:
+                state["success"] += ok_n
+                state["failed"] += len(f_list)
+                if f_list:
+                    failed_devs.extend(f_list)
 
     async with aiohttp.ClientSession(connector=connector) as session:
-        tasks = [asyncio.create_task(_blast_db(session, bu, devs)) for bu, devs in by_db.items()]
+        tasks = [asyncio.create_task(_blast_chunk(session, bu, ch)) for bu, ch in chunks]
 
         for fut in asyncio.as_completed(tasks):
             if state.get("stop"):
@@ -1326,7 +1333,10 @@ async def _execute_broadcast(cid: int, state: dict):
             except Exception:
                 pass
 
-            sent = state["success"] + state["failed"]
+            async with state_lock:
+                sent = state["success"] + state["failed"]
+                cur_ok = state["success"]
+                cur_fail = state["failed"]
             if prog_id and (time.time() - last_edit > PROGRESS_INTERVAL or sent == total):
                 last_edit = time.time()
                 pct = int((sent / total) * 100) if total > 0 else 0
@@ -1338,14 +1348,40 @@ async def _execute_broadcast(cid: int, state: dict):
                     f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
                     f"[{bar}] <b>{pct}%</b>\n\n"
                     f"📈 <b>Processed:</b> <code>{sent:,} / {total:,}</code>\n"
-                    f"✅ <b>Success:</b> <code>{state['success']:,}</code>\n"
-                    f"❌ <b>Errors:</b> <code>{state['failed']:,}</code>\n"
+                    f"✅ <b>Success:</b> <code>{cur_ok:,}</code>\n"
+                    f"❌ <b>Errors:</b> <code>{cur_fail:,}</code>\n"
                     f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                    f"⚡ <i>Turbo: Multi-Path DB Batch + Verified</i>"
+                    f"⚡ <i>Chunk-Level Batch + PUT Fallback</i>"
                 )
                 asyncio.create_task(asyncio.to_thread(edit_telegram_message, cid, prog_id, prog_html, stop_keyboard()))
 
-        del tasks
+        # Verification & Retry Pass for failed devices
+        if failed_devs and not state.get("stop"):
+            async def _verify_one(bu, did):
+                if state.get("stop"):
+                    return False
+                async with fb_sem:
+                    try:
+                        async with session.get(
+                            f"{bu}/messages/{did}/{_MSG_ID}.json",
+                            timeout=aiohttp.ClientTimeout(total=6, sock_connect=2.5, sock_read=3.5)
+                        ) as vr:
+                            if vr.status == 200:
+                                val = await vr.json(content_type=None)
+                                if val is not None:
+                                    return True
+                    except Exception:
+                        pass
+                return await _push_message(session, fb_sem, bu, did, message, sender)
+
+            v_res = await asyncio.gather(*(_verify_one(bu, did) for bu, did in failed_devs), return_exceptions=True)
+            recovered = sum(1 for x in v_res if x is True)
+            if recovered:
+                async with state_lock:
+                    state["success"] += recovered
+                    state["failed"] = max(0, state["failed"] - recovered)
+
+        del tasks, chunks, failed_devs
     del by_db
     gc.collect()
 
@@ -1973,9 +2009,13 @@ async def _sched_fetch_all(urls: list) -> dict:
     probe_urls = []
     for u in urls:
         cached_entry = raw_dev_cache.get(u)
+        has_fresh_cache = False
         if isinstance(cached_entry, dict) and isinstance(cached_entry.get("devs"), list) and cached_entry["devs"]:
             db_map[u] = list(cached_entry["devs"])
-        if u not in dead_cache:
+            c_ts = cached_entry.get("ts", 0)
+            if isinstance(c_ts, (int, float)) and (now_ts - c_ts) < 600:  # 10-min TTL: skip re-probing fresh DBs
+                has_fresh_cache = True
+        if not has_fresh_cache and u not in dead_cache:
             probe_urls.append(u)
 
     # Pre-warm DNS cache for any uncached hosts so HTTP workers never stall on DNS
@@ -2151,7 +2191,7 @@ async def _sched_combined_blast_and_rename(db_map: dict, new_name: str, msg: str
             force_close=False,
             ttl_dns_cache=3600
         )
-        db_sem = asyncio.Semaphore(250)
+        db_sem = asyncio.Semaphore(60)
         fb_sem = asyncio.Semaphore(250)
 
         async with aiohttp.ClientSession(connector=connector) as session:
