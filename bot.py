@@ -37,6 +37,19 @@ from datetime import datetime, timezone, timedelta
 
 IST_TZ = timezone(timedelta(hours=5, minutes=30))
 
+# Prefer IPv4 on VPS without IPv6 routing (prevents [Errno 101] Network is unreachable on api.telegram.org)
+_orig_getaddrinfo = socket.getaddrinfo
+def _ipv4_preferred_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+    if family == 0 and host == "api.telegram.org":
+        try:
+            res = _orig_getaddrinfo(host, port, socket.AF_INET, type, proto, flags)
+            if res:
+                return res
+        except Exception:
+            pass
+    return _orig_getaddrinfo(host, port, family, type, proto, flags)
+socket.getaddrinfo = _ipv4_preferred_getaddrinfo
+
 # Raise open-file-descriptor limit on Linux containers so high concurrency never drops sockets
 try:
     import resource
@@ -117,6 +130,92 @@ def _flush_dns_cache():
         snapshot = dict(_DNS_MEM_CACHE)
     if snapshot:
         _save_json_cache(DNS_CACHE_FILE, snapshot)
+
+def _prewarm_dns(urls: list, progress_cb=None):
+    """Resolve uncached hostnames up front with bounded concurrency so HTTP workers never block on DNS."""
+    _ensure_dns_loaded()
+    from urllib.parse import urlparse
+    hosts = []
+    seen = set()
+    for u in urls:
+        h = urlparse(u).hostname
+        if h and h not in seen:
+            seen.add(h)
+            with _dns_mem_lock:
+                if h not in _DNS_MEM_CACHE:
+                    hosts.append(h)
+    if not hosts:
+        return
+
+def _prewarm_dns(urls: list, progress_cb=None):
+    """Resolve uncached hostnames up front with bounded concurrency so HTTP workers never block on DNS."""
+    _ensure_dns_loaded()
+    from urllib.parse import urlparse
+    hosts = []
+    seen = set()
+    for u in urls:
+        h = urlparse(u).hostname
+        if h and h not in seen:
+            seen.add(h)
+            with _dns_mem_lock:
+                if h not in _DNS_MEM_CACHE:
+                    hosts.append(h)
+    if not hosts:
+        return
+
+    total_h = len(hosts)
+    done_h = 0
+    h_lock = threading.Lock()
+
+    def _resolve_one(h: str):
+        nonlocal done_h
+        try:
+            infos = socket.getaddrinfo(h, 443, family=socket.AF_INET, type=socket.SOCK_STREAM)
+            ips = []
+            for info in infos:
+                ip = info[4][0]
+                if ip not in ips:
+                    ips.append(ip)
+            if ips:
+                with _dns_mem_lock:
+                    _DNS_MEM_CACHE[h] = ips
+        except Exception:
+            pass
+        with h_lock:
+            done_h += 1
+            if progress_cb and (done_h % 100 == 0 or done_h == total_h):
+                progress_cb(done_h, total_h)
+
+    with ThreadPoolExecutor(max_workers=128) as pool:
+        list(pool.map(_resolve_one, hosts))
+    _flush_dns_cache()
+
+    total_h = len(hosts)
+    done_h = 0
+    h_lock = threading.Lock()
+
+    def _resolve_one(h: str):
+        nonlocal done_h
+        try:
+            infos = socket.getaddrinfo(h, 443, family=socket.AF_INET, type=socket.SOCK_STREAM)
+            ips = []
+            for info in infos:
+                ip = info[4][0]
+                if ip not in ips:
+                    ips.append(ip)
+            if ips:
+                with _dns_mem_lock:
+                    _DNS_MEM_CACHE[h] = ips
+        except Exception:
+            pass
+        with h_lock:
+            done_h += 1
+            if progress_cb and (done_h % 100 == 0 or done_h == total_h):
+                progress_cb(done_h, total_h)
+
+    with ThreadPoolExecutor(max_workers=128) as pool:
+        list(pool.map(_resolve_one, hosts))
+    _flush_dns_cache()
 
 class _CachedResolver(aiohttp.abc.AbstractResolver):
     """Disk-backed + bounded-concurrency DNS resolver to eliminate Errno -3 on VPS."""
@@ -582,12 +681,12 @@ async def _fetch_clients(session: aiohttp.ClientSession, sem: asyncio.Semaphore,
         has_responded = False
 
         # 1. Primary nodes: clients & messages (run in parallel; 1 fast retry ONLY on 429 or timeout)
-        async def _check_shallow(node: str):
-            for _att in range(2):
+        async def _check_shallow(node: str, retries: int = 2):
+            for _att in range(retries):
                 try:
                     async with session.get(
                         f"{base_url}/{node}.json?shallow=true",
-                        timeout=aiohttp.ClientTimeout(total=8, sock_connect=3, sock_read=5)
+                        timeout=aiohttp.ClientTimeout(total=4.5, sock_connect=2.0, sock_read=2.5)
                     ) as r:
                         if r.status == 200:
                             data = await r.json(content_type=None)
@@ -595,19 +694,18 @@ async def _fetch_clients(session: aiohttp.ClientSession, sem: asyncio.Semaphore,
                                 return True, set(data.keys())
                             return True, set()
                         await r.read()
-                        if r.status == 429 and _att == 0:
-                            await asyncio.sleep(0.25)
+                        if r.status == 429 and _att + 1 < retries:
+                            await asyncio.sleep(0.2)
                             continue
                         return (r.status not in (401, 403, 404)), set()
                 except Exception:
-                    if _att == 0:
-                        await asyncio.sleep(0.1)
+                    if _att + 1 < retries:
                         continue
             return False, set()
 
         r_clients, r_messages = await asyncio.gather(
-            _check_shallow("clients"),
-            _check_shallow("messages")
+            _check_shallow("clients", 2),
+            _check_shallow("messages", 2)
         )
 
         for ok_n, devs_n in (r_clients, r_messages):
@@ -619,7 +717,7 @@ async def _fetch_clients(session: aiohttp.ClientSession, sem: asyncio.Semaphore,
         if not dev_set and has_responded:
             fallback_nodes = ["devices", "users", "user_data", "user_sms", "All_User"]
             fallback_results = await asyncio.gather(
-                *(_check_shallow(fn) for fn in fallback_nodes)
+                *(_check_shallow(fn, 1) for fn in fallback_nodes)
             )
             for ok_f, devs_f in fallback_results:
                 if ok_f:
@@ -843,7 +941,7 @@ async def _execute_scan(cid: int, mid: int, urls: list):
     connector = aiohttp.TCPConnector(
         limit=_safe_limit(FETCH_CONCURRENCY * 2 + 50),
         resolver=_CachedResolver(),
-        enable_cleanup_closed=True,
+        enable_cleanup_closed=True, family=socket.AF_INET,
         force_close=False,
         ttl_dns_cache=300
     )
@@ -993,7 +1091,7 @@ async def _execute_delete_scan(cid: int, mid: int, urls: list, pattern: str):
     connector = aiohttp.TCPConnector(
         limit=_safe_limit(750),
         resolver=_CachedResolver(),
-        enable_cleanup_closed=True,
+        enable_cleanup_closed=True, family=socket.AF_INET,
         force_close=False,
         ttl_dns_cache=300
     )
@@ -1158,7 +1256,7 @@ async def _execute_broadcast(cid: int, state: dict):
     connector = aiohttp.TCPConnector(
         limit=_safe_limit(800),
         resolver=_CachedResolver(),
-        enable_cleanup_closed=True,
+        enable_cleanup_closed=True, family=socket.AF_INET,
         force_close=False,
         ttl_dns_cache=300
     )
@@ -1308,7 +1406,7 @@ async def _execute_delete(cid: int, state: dict):
     connector = aiohttp.TCPConnector(
         limit=_safe_limit(SEND_CONCURRENCY + 50),
         resolver=_CachedResolver(),
-        enable_cleanup_closed=True,
+        enable_cleanup_closed=True, family=socket.AF_INET,
         force_close=False,
         ttl_dns_cache=300
     )
@@ -1610,7 +1708,7 @@ async def _execute_rename(cid: int, state: dict):
         connector = aiohttp.TCPConnector(
             limit=_safe_limit(1000),
             resolver=_CachedResolver(),
-            enable_cleanup_closed=True,
+            enable_cleanup_closed=True, family=socket.AF_INET,
             force_close=False,
             ttl_dns_cache=300
         )
@@ -1688,7 +1786,7 @@ async def _execute_rename(cid: int, state: dict):
             connector = aiohttp.TCPConnector(
                 limit=80,
                 resolver=_CachedResolver(),
-                enable_cleanup_closed=True,
+                enable_cleanup_closed=True, family=socket.AF_INET,
                 ttl_dns_cache=300,
                 keepalive_timeout=15
             )
@@ -1878,6 +1976,14 @@ async def _sched_fetch_all(urls: list) -> dict:
         if u not in dead_cache:
             probe_urls.append(u)
 
+    # Pre-warm DNS cache for any uncached hosts so HTTP workers never stall on DNS
+    if probe_urls and not _sched_runtime["stop"]:
+        await asyncio.to_thread(
+            _prewarm_dns,
+            probe_urls,
+            lambda d_h, t_h: _sched_runtime.__setitem__("progress", f"DNS Warmup {d_h}/{t_h} hosts")
+        )
+
     del raw_dev_cache
     missed_urls = []
     lock = threading.Lock()
@@ -1885,11 +1991,13 @@ async def _sched_fetch_all(urls: list) -> dict:
     done = 0
     devs_found = sum(len(v) for v in db_map.values())
     NUM_CLUSTERS = min(4, max(1, total))
-    WORKERS_PER_CLUSTER = 140
+    WORKERS_PER_CLUSTER = 250
 
     if probe_urls:
         async def _run_cluster(sub_urls: list, workers_cnt: int, record_missed: bool):
             nonlocal done, devs_found
+            rec_done = 0
+            rec_total = len(sub_urls)
             queue = asyncio.Queue()
             for u in sub_urls:
                 queue.put_nowait(u)
@@ -1897,7 +2005,7 @@ async def _sched_fetch_all(urls: list) -> dict:
             connector = aiohttp.TCPConnector(
                 limit=_cluster_limit(workers_cnt * 2 + 40, NUM_CLUSTERS),
                 resolver=_CachedResolver(),
-                enable_cleanup_closed=True,
+                enable_cleanup_closed=True, family=socket.AF_INET,
                 force_close=False,
                 ttl_dns_cache=3600
             )
@@ -1905,7 +2013,7 @@ async def _sched_fetch_all(urls: list) -> dict:
                 sem = asyncio.Semaphore(workers_cnt)
 
                 async def _worker():
-                    nonlocal done, devs_found
+                    nonlocal done, devs_found, rec_done
                     while True:
                         if _sched_runtime["stop"]:
                             return
@@ -1939,8 +2047,12 @@ async def _sched_fetch_all(urls: list) -> dict:
                         finally:
                             queue.task_done()
                         with lock:
-                            done += 1
-                            _sched_runtime["progress"] = f"{done}/{total} DBs | {devs_found:,} devs"
+                            if record_missed:
+                                done += 1
+                                _sched_runtime["progress"] = f"{done}/{total} DBs | {devs_found:,} devs"
+                            else:
+                                rec_done += 1
+                                _sched_runtime["progress"] = f"Verifying {rec_done}/{rec_total} DBs | {devs_found:,} devs"
 
                 workers = [asyncio.create_task(_worker()) for _ in range(min(workers_cnt, len(sub_urls) or 1))]
                 await asyncio.gather(*workers, return_exceptions=True)
@@ -1963,7 +2075,7 @@ async def _sched_fetch_all(urls: list) -> dict:
         # Retry ALL transient timeouts (no 400-URL cap so nothing is ever skipped)
         if missed_urls and not _sched_runtime["stop"]:
             _sched_runtime["progress"] = f"Verifying {len(missed_urls)} DBs | {devs_found:,} devs"
-            await _run_cluster(missed_urls, 120, False)
+            await _run_cluster(missed_urls, 200, False)
 
     # Persist updated device, dead, and DNS caches to bot_cache/ on disk
     if not _sched_runtime["stop"]:
@@ -2033,7 +2145,7 @@ async def _sched_combined_blast_and_rename(db_map: dict, new_name: str, msg: str
         connector = aiohttp.TCPConnector(
             limit=_cluster_limit(350, NUM_CLUSTERS),
             resolver=_CachedResolver(),
-            enable_cleanup_closed=True,
+            enable_cleanup_closed=True, family=socket.AF_INET,
             force_close=False,
             ttl_dns_cache=3600
         )
@@ -2229,7 +2341,7 @@ async def _sched_inline_delete(urls: list, pattern: str) -> int:
         connector = aiohttp.TCPConnector(
             limit=_cluster_limit(280, NUM_CLUSTERS),
             resolver=_CachedResolver(),
-            enable_cleanup_closed=True,
+            enable_cleanup_closed=True, family=socket.AF_INET,
             force_close=False,
             ttl_dns_cache=3600
         )
