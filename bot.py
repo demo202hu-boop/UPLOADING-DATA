@@ -73,83 +73,13 @@ def _new_fast_loop(dns_workers: int = 32):
     loop.set_default_executor(dns_pool)
     return loop, dns_pool
 
-# ── Persistent Disk Cache (Zero Extra RAM, Ultra-Fast Warm Runs) ──────────────
-CACHE_DIR         = os.environ.get("CACHE_DIR", "bot_cache")
-DEV_CACHE_FILE    = os.path.join(CACHE_DIR, "devices_map.json")
-DEAD_CACHE_FILE   = os.path.join(CACHE_DIR, "dead_urls.json")
-DNS_CACHE_FILE    = os.path.join(CACHE_DIR, "dns_cache.json")
-DEAD_CACHE_TTL    = 900  # 15 minutes before re-probing 401/403/404 links
-_cache_lock       = threading.Lock()
+# ── Lightweight In-Memory DNS Cache (Zero Disk Cache, Pure Real-Time) ────────
 _dns_mem_lock     = threading.Lock()
 _dns_net_sem      = threading.Semaphore(32)  # Prevents flooding systemd-resolved (no Errno -3)
 _DNS_MEM_CACHE    = {}
-_DNS_CACHE_LOADED = False
-
-def _ensure_cache_dir():
-    try:
-        os.makedirs(CACHE_DIR, exist_ok=True)
-    except Exception:
-        pass
-
-def _load_json_cache(path: str) -> dict:
-    with _cache_lock:
-        if not os.path.exists(path):
-            return {}
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            return data if isinstance(data, dict) else {}
-        except Exception:
-            return {}
-
-def _save_json_cache(path: str, data: dict):
-    _ensure_cache_dir()
-    with _cache_lock:
-        try:
-            tmp = path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False)
-            os.replace(tmp, path)
-        except Exception:
-            pass
-
-def _ensure_dns_loaded():
-    global _DNS_CACHE_LOADED
-    if _DNS_CACHE_LOADED:
-        return
-    loaded = _load_json_cache(DNS_CACHE_FILE)
-    with _dns_mem_lock:
-        if not _DNS_CACHE_LOADED:
-            for h, v in loaded.items():
-                if isinstance(v, list) and v:
-                    _DNS_MEM_CACHE[h] = v
-            _DNS_CACHE_LOADED = True
-
-def _flush_dns_cache():
-    with _dns_mem_lock:
-        snapshot = dict(_DNS_MEM_CACHE)
-    if snapshot:
-        _save_json_cache(DNS_CACHE_FILE, snapshot)
 
 def _prewarm_dns(urls: list, progress_cb=None):
-    """Resolve uncached hostnames up front with bounded concurrency so HTTP workers never block on DNS."""
-    _ensure_dns_loaded()
-    from urllib.parse import urlparse
-    hosts = []
-    seen = set()
-    for u in urls:
-        h = urlparse(u).hostname
-        if h and h not in seen:
-            seen.add(h)
-            with _dns_mem_lock:
-                if h not in _DNS_MEM_CACHE:
-                    hosts.append(h)
-    if not hosts:
-        return
-
-def _prewarm_dns(urls: list, progress_cb=None):
-    """Resolve uncached hostnames up front with bounded concurrency so HTTP workers never block on DNS."""
-    _ensure_dns_loaded()
+    """Resolve hostnames up front in memory so HTTP workers never block on DNS."""
     from urllib.parse import urlparse
     hosts = []
     seen = set()
@@ -188,39 +118,10 @@ def _prewarm_dns(urls: list, progress_cb=None):
 
     with ThreadPoolExecutor(max_workers=128) as pool:
         list(pool.map(_resolve_one, hosts))
-    _flush_dns_cache()
-
-    total_h = len(hosts)
-    done_h = 0
-    h_lock = threading.Lock()
-
-    def _resolve_one(h: str):
-        nonlocal done_h
-        try:
-            infos = socket.getaddrinfo(h, 443, family=socket.AF_INET, type=socket.SOCK_STREAM)
-            ips = []
-            for info in infos:
-                ip = info[4][0]
-                if ip not in ips:
-                    ips.append(ip)
-            if ips:
-                with _dns_mem_lock:
-                    _DNS_MEM_CACHE[h] = ips
-        except Exception:
-            pass
-        with h_lock:
-            done_h += 1
-            if progress_cb and (done_h % 100 == 0 or done_h == total_h):
-                progress_cb(done_h, total_h)
-
-    with ThreadPoolExecutor(max_workers=128) as pool:
-        list(pool.map(_resolve_one, hosts))
-    _flush_dns_cache()
 
 class _CachedResolver(aiohttp.abc.AbstractResolver):
-    """Disk-backed + bounded-concurrency DNS resolver to eliminate Errno -3 on VPS."""
+    """In-memory + bounded-concurrency DNS resolver to eliminate Errno -3 on VPS."""
     async def resolve(self, host: str, port: int = 0, family: int = socket.AF_INET):
-        _ensure_dns_loaded()
         with _dns_mem_lock:
             cached = _DNS_MEM_CACHE.get(host)
         if cached:
@@ -1992,54 +1893,27 @@ def _sched_menu_text(cfg: dict) -> str:
 
 async def _sched_fetch_all(urls: list) -> dict:
     """
-    Stage 1: Disk-Cached + 4-Cluster Real-Time Discovery.
-    - Loads bot_cache/devices_map.json & bot_cache/dead_urls.json from disk (0 extra RAM).
-    - Skips known permanent dead/401/403/404 URLs within 6h TTL.
-    - Probes all live URLs across 4 parallel clusters to capture new devices in real time,
-      merges with cached devices so nothing is lost, and updates disk cache.
+    Stage 1: Pure Real-Time Forward-Only Discovery across EVERY link (zero disk cache, no skipping).
+    Completes 0 -> total DBs in one clean forward pass and immediately moves to Stage 2.
     """
-    now_ts = time.time()
-    raw_dev_cache = _load_json_cache(DEV_CACHE_FILE)
-    dead_cache = _load_json_cache(DEAD_CACHE_FILE)
-
-    # Prune expired dead URLs (> 6h)
-    dead_cache = {k: v for k, v in dead_cache.items() if isinstance(v, (int, float)) and (now_ts - v) < DEAD_CACHE_TTL}
-
-    db_map = {}
-    probe_urls = []
-    for u in urls:
-        cached_entry = raw_dev_cache.get(u)
-        has_fresh_cache = False
-        if isinstance(cached_entry, dict) and isinstance(cached_entry.get("devs"), list) and cached_entry["devs"]:
-            db_map[u] = list(cached_entry["devs"])
-            c_ts = cached_entry.get("ts", 0)
-            if isinstance(c_ts, (int, float)) and (now_ts - c_ts) < 90:  # 90s TTL: always re-check after 90s
-                has_fresh_cache = True
-        if not has_fresh_cache and u not in dead_cache:
-            probe_urls.append(u)
-
-    # Pre-warm DNS cache for any uncached hosts so HTTP workers never stall on DNS
-    if probe_urls and not _sched_runtime["stop"]:
+    if urls and not _sched_runtime["stop"]:
         await asyncio.to_thread(
             _prewarm_dns,
-            probe_urls,
+            urls,
             lambda d_h, t_h: _sched_runtime.__setitem__("progress", f"DNS Warmup {d_h}/{t_h} hosts")
         )
 
-    del raw_dev_cache
-    missed_urls = []
+    db_map = {}
     lock = threading.Lock()
-    total = len(probe_urls)
+    total = len(urls)
     done = 0
-    devs_found = sum(len(v) for v in db_map.values())
+    devs_found = 0
     NUM_CLUSTERS = min(2, max(1, total))
     WORKERS_PER_CLUSTER = 250
 
-    if probe_urls:
-        async def _run_cluster(sub_urls: list, workers_cnt: int, record_missed: bool):
+    if urls:
+        async def _run_cluster(sub_urls: list, workers_cnt: int):
             nonlocal done, devs_found
-            rec_done = 0
-            rec_total = len(sub_urls)
             queue = asyncio.Queue()
             for u in sub_urls:
                 queue.put_nowait(u)
@@ -2055,7 +1929,7 @@ async def _sched_fetch_all(urls: list) -> dict:
                 sem = asyncio.Semaphore(workers_cnt)
 
                 async def _worker():
-                    nonlocal done, devs_found, rec_done
+                    nonlocal done, devs_found
                     while True:
                         if _sched_runtime["stop"]:
                             return
@@ -2065,36 +1939,17 @@ async def _sched_fetch_all(urls: list) -> dict:
                             return
                         try:
                             bu, devs = await _fetch_clients(session, sem, u)
-                            with lock:
-                                if devs:
-                                    old = db_map.get(bu)
-                                    if old:
-                                        merged = list(dict.fromkeys(old + devs))
-                                        devs_found += len(merged) - len(old)
-                                        db_map[bu] = merged
-                                    else:
-                                        db_map[bu] = devs
-                                        devs_found += len(devs)
-                                    dead_cache.pop(bu, None)
-                                elif devs is not None:
-                                    # Responded empty / 401 / 403 / 404
-                                    if bu not in db_map:
-                                        dead_cache[bu] = now_ts
-                                elif record_missed:
-                                    missed_urls.append(bu)
-                        except Exception:
-                            if record_missed:
+                            if devs:
                                 with lock:
-                                    missed_urls.append(u)
+                                    db_map[bu] = devs
+                                    devs_found += len(devs)
+                        except Exception:
+                            pass
                         finally:
                             queue.task_done()
                         with lock:
-                            if record_missed:
-                                done += 1
-                                _sched_runtime["progress"] = f"{done}/{total} DBs | {devs_found:,} devs"
-                            else:
-                                rec_done += 1
-                                _sched_runtime["progress"] = f"Verifying {rec_done}/{rec_total} DBs | {devs_found:,} devs"
+                            done += 1
+                            _sched_runtime["progress"] = f"{done}/{total} DBs | {devs_found:,} devs"
 
                 workers = [asyncio.create_task(_worker()) for _ in range(min(workers_cnt, len(sub_urls) or 1))]
                 await asyncio.gather(*workers, return_exceptions=True)
@@ -2102,32 +1957,18 @@ async def _sched_fetch_all(urls: list) -> dict:
         def _cluster_thread(sub_urls: list):
             loop, dns_pool = _new_fast_loop(32)
             try:
-                loop.run_until_complete(_run_cluster(sub_urls, WORKERS_PER_CLUSTER, True))
+                loop.run_until_complete(_run_cluster(sub_urls, WORKERS_PER_CLUSTER))
             finally:
                 loop.close()
                 dns_pool.shutdown(wait=False)
 
-        slices = [probe_urls[i::NUM_CLUSTERS] for i in range(NUM_CLUSTERS)]
+        slices = [urls[i::NUM_CLUSTERS] for i in range(NUM_CLUSTERS)]
         threads = [threading.Thread(target=_cluster_thread, args=(s,), daemon=True) for s in slices if s]
         for t in threads:
             t.start()
         for t in threads:
             await asyncio.to_thread(t.join)
 
-        # Quick verification pass (capped at 200 DBs so Stage 1 never stalls)
-        if missed_urls and not _sched_runtime["stop"]:
-            _sched_runtime["progress"] = f"Verifying {min(len(missed_urls), 200)} DBs | {devs_found:,} devs"
-            await _run_cluster(missed_urls[:200], 120, False)
-
-    # Persist updated device, dead, and DNS caches to bot_cache/ on disk
-    if not _sched_runtime["stop"]:
-        disk_payload = {bu: {"devs": devs, "ts": now_ts} for bu, devs in db_map.items() if devs}
-        await asyncio.to_thread(_save_json_cache, DEV_CACHE_FILE, disk_payload)
-        await asyncio.to_thread(_save_json_cache, DEAD_CACHE_FILE, dead_cache)
-        await asyncio.to_thread(_flush_dns_cache)
-        del disk_payload
-
-    del dead_cache, probe_urls, missed_urls
     gc.collect()
     return db_map
 
@@ -2383,17 +2224,7 @@ async def _sched_inline_delete(urls: list, pattern: str) -> int:
         *[kw.encode("utf-8") for kw in _SPAM_KEYWORDS],
         *[p.encode("utf-8") for p in pats_lower],
     })
-    # Skip dead/401/403/404 URLs cached on disk within 6h TTL
-    now_ts = time.time()
-    dead_cache = _load_json_cache(DEAD_CACHE_FILE)
-    active_urls = [
-        u for u in urls
-        if not (isinstance(dead_cache.get(u), (int, float)) and (now_ts - dead_cache[u]) < DEAD_CACHE_TTL)
-    ]
-    del dead_cache
-    if not active_urls:
-        active_urls = urls
-
+    active_urls = urls
     total_urls = len(active_urls)
     done = 0
     total_deleted = 0
