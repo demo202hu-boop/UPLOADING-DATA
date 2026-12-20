@@ -66,7 +66,7 @@ def _safe_limit(desired: int) -> int:
 def _cluster_limit(desired: int, clusters: int = 4) -> int:
     return max(60, min(desired, (_FD_LIMIT - 128) // max(1, clusters)))
 
-def _new_fast_loop(dns_workers: int = 32):
+def _new_fast_loop(dns_workers: int = 4):
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     dns_pool = ThreadPoolExecutor(max_workers=dns_workers)
@@ -116,7 +116,7 @@ def _prewarm_dns(urls: list, progress_cb=None):
             if progress_cb and (done_h % 100 == 0 or done_h == total_h):
                 progress_cb(done_h, total_h)
 
-    with ThreadPoolExecutor(max_workers=128) as pool:
+    with ThreadPoolExecutor(max_workers=8) as pool:
         list(pool.map(_resolve_one, hosts))
 
 class _CachedResolver(aiohttp.abc.AbstractResolver):
@@ -187,7 +187,7 @@ _MSG_ID   = "zzzzzzzz_panelxlucky"
 _MSG_NUM  = 9999999999999
 TG_API    = f"https://api.telegram.org/bot{BOT_TOKEN}"
 
-bot = telebot.TeleBot(BOT_TOKEN, threaded=True, num_threads=16)
+bot = telebot.TeleBot(BOT_TOKEN, threaded=True, num_threads=2)
 
 # ── User Registry & State Machine ───────────────────────────────────────────
 _jobs: dict = {}
@@ -916,7 +916,7 @@ async def _execute_scan(cid: int, mid: int, urls: list):
     return all_targets, active_urls, empty, errors
 
 def _scan_thread(cid: int, mid: int, urls: list):
-    loop, _dns_pool = _new_fast_loop(32)
+    loop, _dns_pool = _new_fast_loop(4)
     state = _get(cid)
     try:
         targets, active_urls, empty, errors = loop.run_until_complete(_execute_scan(cid, mid, urls))
@@ -1074,7 +1074,7 @@ async def _execute_delete_scan(cid: int, mid: int, urls: list, pattern: str):
     return all_delete_targets
 
 def _delete_scan_thread(cid: int, mid: int, urls: list, pattern: str):
-    loop, _dns_pool = _new_fast_loop(32)
+    loop, _dns_pool = _new_fast_loop(4)
     state = _get(cid)
     try:
         delete_targets = loop.run_until_complete(_execute_delete_scan(cid, mid, urls, pattern))
@@ -1307,7 +1307,7 @@ async def _execute_broadcast(cid: int, state: dict):
         send_telegram_message(cid, summary, reply_markup=main_menu_keyboard())
 
 def _broadcast_thread(cid: int, state: dict):
-    loop, _dns_pool = _new_fast_loop(32)
+    loop, _dns_pool = _new_fast_loop(4)
     try:
         loop.run_until_complete(_execute_broadcast(cid, state))
     except Exception as e:
@@ -1458,7 +1458,7 @@ async def _execute_delete(cid: int, state: dict):
         send_telegram_message(cid, summary, reply_markup=main_menu_keyboard())
 
 def _delete_thread(cid: int, state: dict):
-    loop, _dns_pool = _new_fast_loop(32)
+    loop, _dns_pool = _new_fast_loop(4)
     try:
         loop.run_until_complete(_execute_delete(cid, state))
     except Exception as e:
@@ -1772,7 +1772,7 @@ async def _execute_rename(cid: int, state: dict):
         send_telegram_message(cid, summary, reply_markup=main_menu_keyboard())
 
 def _rename_thread(cid: int, state: dict):
-    loop, _dns_pool = _new_fast_loop(32)
+    loop, _dns_pool = _new_fast_loop(4)
     try:
         loop.run_until_complete(_execute_rename(cid, state))
     except Exception as e:
@@ -1955,7 +1955,7 @@ async def _sched_fetch_all(urls: list) -> dict:
                 await asyncio.gather(*workers, return_exceptions=True)
 
         def _cluster_thread(sub_urls: list):
-            loop, dns_pool = _new_fast_loop(32)
+            loop, dns_pool = _new_fast_loop(4)
             try:
                 loop.run_until_complete(_run_cluster(sub_urls, WORKERS_PER_CLUSTER))
             finally:
@@ -2144,7 +2144,7 @@ async def _sched_combined_blast_and_rename(db_map: dict, new_name: str, msg: str
             await asyncio.gather(*workers, return_exceptions=True)
 
     def _blast_cluster_thread(cluster_chunks: list):
-        loop, dns_pool = _new_fast_loop(32)
+        loop, dns_pool = _new_fast_loop(4)
         try:
             loop.run_until_complete(_run_blast_cluster(cluster_chunks))
         finally:
@@ -2521,7 +2521,7 @@ def _direct_auto_delete_thread(cid: int, mid: int, urls: list):
     poller = threading.Thread(target=_progress_poller, daemon=True)
     poller.start()
 
-    loop, _dns_pool = _new_fast_loop(32)
+    loop, _dns_pool = _new_fast_loop(4)
     total_deleted = 0
     try:
         _sched_runtime["stop"] = False
@@ -2579,7 +2579,7 @@ def _run_scheduler_job(notify_cid: int = None, status_mid: int = None):
     del_pat = cfg.get("delete_pattern", "").strip()
     stopped = False
 
-    loop, dns_pool = _new_fast_loop(32)
+    loop, dns_pool = _new_fast_loop(4)
     try:
         # Stage 1: Fetch all devices
         db_map = loop.run_until_complete(_sched_fetch_all(urls))
