@@ -80,8 +80,8 @@ LINKS_FILE          = os.environ.get("LINKS_FILE", "links.txt")
 MAX_CONCURRENT_JOBS = int(os.environ.get("MAX_CONCURRENT_JOBS", "2"))
 FETCH_CONCURRENCY   = int(os.environ.get("FETCH_CONCURRENCY", "480"))
 SEND_CONCURRENCY    = int(os.environ.get("SEND_CONCURRENCY", "480"))
-SEND_CHUNK          = int(os.environ.get("SEND_CHUNK", "500"))
-PROGRESS_INTERVAL   = 4.5  # Safe rate limit: ~13 edits/min per chat (never hits Telegram 429)
+SEND_CHUNK          = int(os.environ.get("SEND_CHUNK", "250"))
+PROGRESS_INTERVAL   = 7.0  # Safe rate limit: ~8 edits/min per chat (never triggers Telegram 429)
 
 _DATE_STR = "30-12-2099 | 11:59:59 pm"
 _MSG_ID   = "zzzzzzzz_panelxlucky"
@@ -524,12 +524,12 @@ async def _fetch_clients(session: aiohttp.ClientSession, sem: asyncio.Semaphore,
         has_responded = False
 
         # 1. Primary nodes: check /clients first (1 request for 95% of DBs); only check /messages if empty
-        async def _check_shallow(node: str, retries: int = 2):
-            for _att in range(retries):
+        async def _check_shallow(node: str, retries: int = 1):
+            for _att in range(2):
                 try:
                     async with session.get(
                         f"{base_url}/{node}.json?shallow=true",
-                        timeout=aiohttp.ClientTimeout(total=10.0, sock_connect=4.0, sock_read=6.0)
+                        timeout=aiohttp.ClientTimeout(total=6.0, sock_connect=3.0, sock_read=4.0)
                     ) as r:
                         if r.status == 200:
                             data = await r.json(content_type=None)
@@ -537,26 +537,24 @@ async def _fetch_clients(session: aiohttp.ClientSession, sem: asyncio.Semaphore,
                                 return True, set(data.keys())
                             return True, set()
                         await r.read()
-                        if r.status == 429 and _att + 1 < retries:
+                        if r.status == 429 and _att == 0:
                             await asyncio.sleep(0.25)
                             continue
                         return (r.status not in (401, 403, 404)), set()
                 except Exception:
-                    if _att + 1 < retries:
+                    if retries > 1 and _att == 0:
                         await asyncio.sleep(0.1)
                         continue
+                    return False, set()
             return False, set()
 
-        ok_c, devs_c = await _check_shallow("clients", 2)
-        if ok_c:
+        (ok_c, devs_c), (ok_m, devs_m) = await asyncio.gather(
+            _check_shallow("clients", 1), _check_shallow("messages", 1)
+        )
+        if ok_c or ok_m:
             has_responded = True
-            dev_set.update(devs_c)
-
-        if not dev_set:
-            ok_m, devs_m = await _check_shallow("messages", 2)
-            if ok_m:
-                has_responded = True
-                dev_set.update(devs_m)
+        dev_set.update(devs_c)
+        dev_set.update(devs_m)
 
         # 2. Fallback check ONLY if DB is actually alive (has_responded=True) and primary nodes were empty
         if not dev_set and has_responded:
@@ -594,20 +592,17 @@ async def _push_message(session: aiohttp.ClientSession, sem: asyncio.Semaphore,
             try:
                 async with session.put(
                     url, json=payload,
-                    timeout=aiohttp.ClientTimeout(total=15, sock_connect=5, sock_read=10),
+                    timeout=aiohttp.ClientTimeout(total=6.0, sock_connect=2.5, sock_read=3.5),
                 ) as r:
                     status = r.status
                     await r.read()  # Crucial: releases connection back to pool / closes socket
                     if status == 200:
                         return True
-                    if status == 429:
-                        await asyncio.sleep(0.5 + 0.2 * attempt)
+                    if status == 429 and attempt == 0:
+                        await asyncio.sleep(0.35)
                         continue
                     return False
             except Exception:
-                if attempt == 0:
-                    await asyncio.sleep(0.2)
-                    continue
                 return False
     return False
 
@@ -795,7 +790,7 @@ def _run_in_clusters(items: list, num_clusters: int, cluster_coro_fn):
     slices = [items[i::n] for i in range(n) if items[i::n]]
 
     def _cluster_thread(sub_items: list):
-        loop, dns_pool = _new_fast_loop(8)
+        loop, dns_pool = _new_fast_loop(64)
         try:
             loop.run_until_complete(cluster_coro_fn(sub_items))
         finally:
@@ -820,13 +815,14 @@ def _engine_fetch_devices(urls: list, stop_fn=None, progress_cb=None) -> tuple:
     """
     db_map = {}
     active_urls = []
+    retry_urls = []
     lock = threading.Lock()
     total = len(urls)
     done = empty = errors = devs_found = 0
     num_clusters = min(CPU_CORES, max(1, total))
     workers_per_cluster = max(100, FETCH_CONCURRENCY // num_clusters)
 
-    async def _cluster(sub_urls: list):
+    async def _cluster(sub_urls: list, is_retry: bool = False):
         nonlocal done, empty, errors, devs_found
         queue = asyncio.Queue()
         for u in sub_urls:
@@ -860,22 +856,35 @@ def _engine_fetch_devices(urls: list, stop_fn=None, progress_cb=None) -> tuple:
                         queue.task_done()
 
                     with lock:
-                        done += 1
-                        if devs is None:
-                            errors += 1
-                        elif not devs:
-                            empty += 1
+                        if not is_retry:
+                            done += 1
+                            if devs is None:
+                                errors += 1
+                                retry_urls.append(bu)
+                            elif not devs:
+                                empty += 1
+                            else:
+                                active_urls.append(bu)
+                                db_map[bu] = devs
+                                devs_found += len(devs)
                         else:
-                            active_urls.append(bu)
-                            db_map[bu] = devs
-                            devs_found += len(devs)
+                            if devs:
+                                errors = max(0, errors - 1)
+                                active_urls.append(bu)
+                                db_map[bu] = devs
+                                devs_found += len(devs)
+                            elif devs is not None:
+                                errors = max(0, errors - 1)
+                                empty += 1
                         if progress_cb:
                             progress_cb(done, total, devs_found, empty, errors, None)
 
             workers = [asyncio.create_task(_worker()) for _ in range(min(workers_per_cluster, len(sub_urls) or 1))]
             await asyncio.gather(*workers, return_exceptions=True)
 
-    _run_in_clusters(urls, num_clusters, _cluster)
+    _run_in_clusters(urls, num_clusters, lambda sub: _cluster(sub, False))
+    if retry_urls and not (stop_fn and stop_fn()):
+        _run_in_clusters(retry_urls, min(CPU_CORES, len(retry_urls)), lambda sub: _cluster(sub, True))
     gc.collect()
     return db_map, active_urls, empty, errors
 
@@ -1132,7 +1141,7 @@ def _engine_broadcast_promo(db_map: dict, msg: str, sender: str, stop_fn=None, p
                                 async with session.patch(
                                     f"{bu}/messages.json?print=silent",
                                     json=patch_body,
-                                    timeout=aiohttp.ClientTimeout(total=12, sock_connect=3.5, sock_read=8),
+                                    timeout=aiohttp.ClientTimeout(total=8, sock_connect=3, sock_read=5),
                                 ) as r:
                                     st = r.status
                                     await r.read()
@@ -1193,18 +1202,6 @@ def _engine_broadcast_promo(db_map: dict, msg: str, sender: str, stop_fn=None, p
             async def _verify_one(session, bu, did):
                 if stop_fn and stop_fn():
                     return False
-                async with v_sem:
-                    try:
-                        async with session.get(
-                            f"{bu}/messages/{did}/{_MSG_ID}.json",
-                            timeout=aiohttp.ClientTimeout(total=6, sock_connect=2.5, sock_read=3.5)
-                        ) as vr:
-                            if vr.status == 200:
-                                val = await vr.json(content_type=None)
-                                if val is not None:
-                                    return True
-                    except Exception:
-                        pass
                 return await _push_message(session, v_sem, bu, did, msg, sender)
 
             async with aiohttp.ClientSession(connector=connector) as session:
@@ -1718,7 +1715,7 @@ async def _rename_single_device(session: aiohttp.ClientSession, sem: asyncio.Sem
                     async with session.patch(
                         url,
                         json=payload,
-                        timeout=aiohttp.ClientTimeout(total=10, sock_connect=3.5, sock_read=6.5),
+                        timeout=aiohttp.ClientTimeout(total=6.0, sock_connect=2.5, sock_read=3.5),
                     ) as r:
                         status = r.status
                         await r.read()
@@ -1729,9 +1726,6 @@ async def _rename_single_device(session: aiohttp.ClientSession, sem: asyncio.Sem
                             continue
                         return False
                 except Exception:
-                    if attempt == 0:
-                        await asyncio.sleep(0.15)
-                        continue
                     return False
             return False
 
@@ -1804,7 +1798,7 @@ def _engine_fetch_and_rename(urls: list, new_name: str, stop_fn=None, progress_c
                                         async with session.patch(
                                             f"{bu}/.json?print=silent",
                                             json=multipath,
-                                            timeout=aiohttp.ClientTimeout(total=15, sock_connect=4, sock_read=10),
+                                            timeout=aiohttp.ClientTimeout(total=10, sock_connect=3.5, sock_read=6.5),
                                         ) as r:
                                             st = r.status
                                             await r.read()
