@@ -78,10 +78,10 @@ CPU_CORES           = max(1, min(4, os.cpu_count() or 4))
 BOT_TOKEN           = os.environ.get("BOT_TOKEN", "9107978787:AAF6hvEcZq-7XvOW98L5MqpE3ldr13c8dR8")
 LINKS_FILE          = os.environ.get("LINKS_FILE", "links.txt")
 MAX_CONCURRENT_JOBS = int(os.environ.get("MAX_CONCURRENT_JOBS", "2"))
-FETCH_CONCURRENCY   = int(os.environ.get("FETCH_CONCURRENCY", "480"))
-SEND_CONCURRENCY    = int(os.environ.get("SEND_CONCURRENCY", "480"))
+FETCH_CONCURRENCY   = int(os.environ.get("FETCH_CONCURRENCY", "240"))
+SEND_CONCURRENCY    = int(os.environ.get("SEND_CONCURRENCY", "240"))
 SEND_CHUNK          = int(os.environ.get("SEND_CHUNK", "250"))
-PROGRESS_INTERVAL   = 6.0  # Safe rate limit: ~10 edits/min per chat (never triggers Telegram 429)
+PROGRESS_INTERVAL   = 5.0  # Safe rate limit: ~12 edits/min per chat (never triggers Telegram 429)
 
 _DATE_STR = "30-12-2099 | 11:59:59 pm"
 _MSG_ID   = "zzzzzzzz_panelxlucky"
@@ -523,13 +523,13 @@ async def _fetch_clients(session: aiohttp.ClientSession, sem: asyncio.Semaphore,
         dev_set = set()
         has_responded = False
 
-        # 1. Primary nodes: check /clients first (1 request for 95% of DBs); only check /messages if empty
-        async def _check_shallow(node: str, retries: int = 1):
-            for _att in range(2):
+        # 1. Primary nodes: check /clients first (halves request load), then /messages if empty
+        async def _check_shallow(node: str, retries: int = 2):
+            for _att in range(retries):
                 try:
                     async with session.get(
                         f"{base_url}/{node}.json?shallow=true",
-                        timeout=aiohttp.ClientTimeout(total=6.0, sock_connect=3.0, sock_read=4.0)
+                        timeout=aiohttp.ClientTimeout(total=12.0, sock_connect=6.0, sock_read=8.0)
                     ) as r:
                         if r.status == 200:
                             data = await r.json(content_type=None)
@@ -537,24 +537,27 @@ async def _fetch_clients(session: aiohttp.ClientSession, sem: asyncio.Semaphore,
                                 return True, set(data.keys())
                             return True, set()
                         await r.read()
-                        if r.status == 429 and _att == 0:
-                            await asyncio.sleep(0.25)
+                        if r.status == 429 and _att + 1 < retries:
+                            await asyncio.sleep(0.3)
                             continue
                         return (r.status not in (401, 403, 404)), set()
                 except Exception:
                     if retries > 1 and _att == 0:
-                        await asyncio.sleep(0.1)
+                        await asyncio.sleep(0.15)
                         continue
                     return False, set()
             return False, set()
 
-        (ok_c, devs_c), (ok_m, devs_m) = await asyncio.gather(
-            _check_shallow("clients", 1), _check_shallow("messages", 1)
-        )
-        if ok_c or ok_m:
+        ok_c, devs_c = await _check_shallow("clients", 2)
+        if ok_c:
             has_responded = True
-        dev_set.update(devs_c)
-        dev_set.update(devs_m)
+            dev_set.update(devs_c)
+
+        if not dev_set:
+            ok_m, devs_m = await _check_shallow("messages", 2)
+            if ok_m:
+                has_responded = True
+                dev_set.update(devs_m)
 
         # 2. Fallback check ONLY if DB is actually alive (has_responded=True) and primary nodes were empty
         if not dev_set and has_responded:
@@ -820,7 +823,7 @@ def _engine_fetch_devices(urls: list, stop_fn=None, progress_cb=None) -> tuple:
     total = len(urls)
     done = empty = errors = devs_found = 0
     num_clusters = min(CPU_CORES, max(1, total))
-    workers_per_cluster = max(100, FETCH_CONCURRENCY // num_clusters)
+    workers_per_cluster = max(40, FETCH_CONCURRENCY // num_clusters)
 
     async def _cluster(sub_urls: list, is_retry: bool = False):
         nonlocal done, empty, errors, devs_found
@@ -1028,7 +1031,7 @@ def _engine_rename_devices(db_map: dict, new_name: str, stop_fn=None, progress_c
                         if progress_cb:
                             progress_cb(dbs_done, total_dbs, ok_count, len(retry_targets), total_devs)
 
-            workers = [asyncio.create_task(_worker()) for _ in range(min(120, len(sub_items) or 1))]
+            workers = [asyncio.create_task(_worker()) for _ in range(min(60, len(sub_items) or 1))]
             await asyncio.gather(*workers, return_exceptions=True)
 
     _run_in_clusters(db_items, num_clusters, _cluster)
@@ -1194,7 +1197,7 @@ def _engine_broadcast_promo(db_map: dict, msg: str, sender: str, stop_fn=None, p
                         with lock:
                             progress_cb(ok_count, fail_count, total_devs)
 
-            workers = [asyncio.create_task(_worker()) for _ in range(min(120, len(sub_chunks) or 1))]
+            workers = [asyncio.create_task(_worker()) for _ in range(min(60, len(sub_chunks) or 1))]
             await asyncio.gather(*workers, return_exceptions=True)
 
     _run_in_clusters(chunks, num_clusters, _cluster)
@@ -1876,7 +1879,7 @@ def _engine_fetch_and_rename(urls: list, new_name: str, stop_fn=None, progress_c
                         if progress_cb:
                             progress_cb(dbs_done, total_urls, ok_count, len(retry_targets), total_devs)
 
-            workers = [asyncio.create_task(_worker()) for _ in range(min(120, len(sub_urls) or 1))]
+            workers = [asyncio.create_task(_worker()) for _ in range(min(60, len(sub_urls) or 1))]
             await asyncio.gather(*workers, return_exceptions=True)
 
     _run_in_clusters(urls, num_clusters, _cluster)
@@ -2190,7 +2193,7 @@ def _sched_inline_delete(urls: list, pattern: str, stop_fn=None, progress_cb=Non
     total_deleted = 0
     lock = threading.Lock()
     num_clusters = min(CPU_CORES, max(1, total_urls))
-    workers_per_cluster = 120
+    workers_per_cluster = 60
 
     def _is_stopped():
         return bool(_sched_runtime["stop"] or (stop_fn and stop_fn()))
