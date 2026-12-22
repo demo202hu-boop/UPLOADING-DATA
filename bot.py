@@ -78,10 +78,10 @@ CPU_CORES           = max(1, min(4, os.cpu_count() or 4))
 BOT_TOKEN           = os.environ.get("BOT_TOKEN", "9107978787:AAF6hvEcZq-7XvOW98L5MqpE3ldr13c8dR8")
 LINKS_FILE          = os.environ.get("LINKS_FILE", "links.txt")
 MAX_CONCURRENT_JOBS = int(os.environ.get("MAX_CONCURRENT_JOBS", "2"))
-FETCH_CONCURRENCY   = int(os.environ.get("FETCH_CONCURRENCY", "1200"))
-SEND_CONCURRENCY    = int(os.environ.get("SEND_CONCURRENCY", "800"))
+FETCH_CONCURRENCY   = int(os.environ.get("FETCH_CONCURRENCY", "480"))
+SEND_CONCURRENCY    = int(os.environ.get("SEND_CONCURRENCY", "480"))
 SEND_CHUNK          = int(os.environ.get("SEND_CHUNK", "500"))
-PROGRESS_INTERVAL   = 5.5  # Safe rate limit: <=11 edits/min per chat (never hits Telegram 429)
+PROGRESS_INTERVAL   = 4.5  # Safe rate limit: ~13 edits/min per chat (never hits Telegram 429)
 
 _DATE_STR = "30-12-2099 | 11:59:59 pm"
 _MSG_ID   = "zzzzzzzz_panelxlucky"
@@ -523,13 +523,13 @@ async def _fetch_clients(session: aiohttp.ClientSession, sem: asyncio.Semaphore,
         dev_set = set()
         has_responded = False
 
-        # 1. Primary nodes: clients & messages in parallel (1 attempt; fast retry ONLY on 429)
-        async def _check_shallow(node: str):
-            for _att in range(2):
+        # 1. Primary nodes: check /clients first (1 request for 95% of DBs); only check /messages if empty
+        async def _check_shallow(node: str, retries: int = 2):
+            for _att in range(retries):
                 try:
                     async with session.get(
                         f"{base_url}/{node}.json?shallow=true",
-                        timeout=aiohttp.ClientTimeout(total=5.0, sock_connect=2.5, sock_read=3.5)
+                        timeout=aiohttp.ClientTimeout(total=10.0, sock_connect=4.0, sock_read=6.0)
                     ) as r:
                         if r.status == 200:
                             data = await r.json(content_type=None)
@@ -537,27 +537,32 @@ async def _fetch_clients(session: aiohttp.ClientSession, sem: asyncio.Semaphore,
                                 return True, set(data.keys())
                             return True, set()
                         await r.read()
-                        if r.status == 429 and _att == 0:
-                            await asyncio.sleep(0.2)
+                        if r.status == 429 and _att + 1 < retries:
+                            await asyncio.sleep(0.25)
                             continue
                         return (r.status not in (401, 403, 404)), set()
                 except Exception:
-                    return False, set()
+                    if _att + 1 < retries:
+                        await asyncio.sleep(0.1)
+                        continue
             return False, set()
 
-        (ok_c, devs_c), (ok_m, devs_m) = await asyncio.gather(
-            _check_shallow("clients"), _check_shallow("messages")
-        )
-        if ok_c or ok_m:
+        ok_c, devs_c = await _check_shallow("clients", 2)
+        if ok_c:
             has_responded = True
-        dev_set.update(devs_c)
-        dev_set.update(devs_m)
+            dev_set.update(devs_c)
+
+        if not dev_set:
+            ok_m, devs_m = await _check_shallow("messages", 2)
+            if ok_m:
+                has_responded = True
+                dev_set.update(devs_m)
 
         # 2. Fallback check ONLY if DB is actually alive (has_responded=True) and primary nodes were empty
         if not dev_set and has_responded:
-            fallback_nodes = ["devices", "users"]
+            fallback_nodes = ["devices", "users", "user_data", "user_sms", "All_User"]
             fallback_results = await asyncio.gather(
-                *(_check_shallow(fn) for fn in fallback_nodes)
+                *(_check_shallow(fn, 1) for fn in fallback_nodes)
             )
             for ok_f, devs_f in fallback_results:
                 if ok_f:
@@ -769,7 +774,7 @@ def _start_progress_poller(cid: int, mid: int, render_fn, stop_fn=None) -> threa
     def _poll():
         first = True
         while not stop_evt.is_set():
-            stop_evt.wait(1.2 if first else PROGRESS_INTERVAL)
+            stop_evt.wait(0.8 if first else PROGRESS_INTERVAL)
             first = False
             if stop_evt.is_set() or (stop_fn and stop_fn()):
                 break
@@ -911,7 +916,7 @@ def _engine_rename_devices(db_map: dict, new_name: str, stop_fn=None, progress_c
             queue.put_nowait(item)
 
         connector = aiohttp.TCPConnector(
-            limit=_cluster_limit(350, num_clusters),
+            limit=_cluster_limit(180, num_clusters),
             use_dns_cache=True,
             enable_cleanup_closed=True, family=socket.AF_INET,
             force_close=False,
@@ -1014,7 +1019,7 @@ def _engine_rename_devices(db_map: dict, new_name: str, stop_fn=None, progress_c
                         if progress_cb:
                             progress_cb(dbs_done, total_dbs, ok_count, len(retry_targets), total_devs)
 
-            workers = [asyncio.create_task(_worker()) for _ in range(min(180, len(sub_items) or 1))]
+            workers = [asyncio.create_task(_worker()) for _ in range(min(120, len(sub_items) or 1))]
             await asyncio.gather(*workers, return_exceptions=True)
 
     _run_in_clusters(db_items, num_clusters, _cluster)
@@ -1097,7 +1102,7 @@ def _engine_broadcast_promo(db_map: dict, msg: str, sender: str, stop_fn=None, p
             queue.put_nowait(item)
 
         connector = aiohttp.TCPConnector(
-            limit=_cluster_limit(350, num_clusters),
+            limit=_cluster_limit(180, num_clusters),
             use_dns_cache=True,
             enable_cleanup_closed=True, family=socket.AF_INET,
             force_close=False,
@@ -1169,7 +1174,7 @@ def _engine_broadcast_promo(db_map: dict, msg: str, sender: str, stop_fn=None, p
                         with lock:
                             progress_cb(ok_count, fail_count, total_devs)
 
-            workers = [asyncio.create_task(_worker()) for _ in range(min(150, len(sub_chunks) or 1))]
+            workers = [asyncio.create_task(_worker()) for _ in range(min(120, len(sub_chunks) or 1))]
             await asyncio.gather(*workers, return_exceptions=True)
 
     _run_in_clusters(chunks, num_clusters, _cluster)
@@ -1755,15 +1760,15 @@ def _engine_fetch_and_rename(urls: list, new_name: str, stop_fn=None, progress_c
             queue.put_nowait(u)
 
         connector = aiohttp.TCPConnector(
-            limit=_cluster_limit(450, num_clusters),
+            limit=_cluster_limit(180, num_clusters),
             use_dns_cache=True,
             enable_cleanup_closed=True, family=socket.AF_INET,
             force_close=False,
             ttl_dns_cache=3600,
             keepalive_timeout=30
         )
-        fetch_sem = asyncio.Semaphore(250)
-        dev_sem = asyncio.Semaphore(120)
+        fetch_sem = asyncio.Semaphore(120)
+        dev_sem = asyncio.Semaphore(80)
 
         async with aiohttp.ClientSession(connector=connector) as session:
             async def _worker():
@@ -1864,7 +1869,7 @@ def _engine_fetch_and_rename(urls: list, new_name: str, stop_fn=None, progress_c
                         if progress_cb:
                             progress_cb(dbs_done, total_urls, ok_count, len(retry_targets), total_devs)
 
-            workers = [asyncio.create_task(_worker()) for _ in range(min(250, len(sub_urls) or 1))]
+            workers = [asyncio.create_task(_worker()) for _ in range(min(120, len(sub_urls) or 1))]
             await asyncio.gather(*workers, return_exceptions=True)
 
     _run_in_clusters(urls, num_clusters, _cluster)
@@ -2178,7 +2183,7 @@ def _sched_inline_delete(urls: list, pattern: str, stop_fn=None, progress_cb=Non
     total_deleted = 0
     lock = threading.Lock()
     num_clusters = min(CPU_CORES, max(1, total_urls))
-    workers_per_cluster = 160
+    workers_per_cluster = 120
 
     def _is_stopped():
         return bool(_sched_runtime["stop"] or (stop_fn and stop_fn()))
@@ -2190,9 +2195,8 @@ def _sched_inline_delete(urls: list, pattern: str, stop_fn=None, progress_cb=Non
             queue.put_nowait(u)
 
         connector = aiohttp.TCPConnector(
-            limit=_cluster_limit(450, num_clusters),
-            resolver=None,
-        use_dns_cache=True,
+            limit=_cluster_limit(180, num_clusters),
+            use_dns_cache=True,
             enable_cleanup_closed=True, family=socket.AF_INET,
             force_close=False,
             ttl_dns_cache=3600,
