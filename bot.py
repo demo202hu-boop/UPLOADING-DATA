@@ -81,7 +81,7 @@ MAX_CONCURRENT_JOBS = int(os.environ.get("MAX_CONCURRENT_JOBS", "2"))
 FETCH_CONCURRENCY   = int(os.environ.get("FETCH_CONCURRENCY", "480"))
 SEND_CONCURRENCY    = int(os.environ.get("SEND_CONCURRENCY", "480"))
 SEND_CHUNK          = int(os.environ.get("SEND_CHUNK", "250"))
-PROGRESS_INTERVAL   = 7.0  # Safe rate limit: ~8 edits/min per chat (never triggers Telegram 429)
+PROGRESS_INTERVAL   = 6.0  # Safe rate limit: ~10 edits/min per chat (never triggers Telegram 429)
 
 _DATE_STR = "30-12-2099 | 11:59:59 pm"
 _MSG_ID   = "zzzzzzzz_panelxlucky"
@@ -417,7 +417,7 @@ def _tg_wait_slot(cid: int):
 def _tg_set_cooldown(retry_after: float):
     global _tg_global_cooldown_until
     with _tg_rate_lock:
-        until = time.time() + float(retry_after) + 1.0
+        until = time.time() + min(float(retry_after) + 1.0, 60.0)
         if until > _tg_global_cooldown_until:
             _tg_global_cooldown_until = until
 
@@ -790,7 +790,7 @@ def _run_in_clusters(items: list, num_clusters: int, cluster_coro_fn):
     slices = [items[i::n] for i in range(n) if items[i::n]]
 
     def _cluster_thread(sub_items: list):
-        loop, dns_pool = _new_fast_loop(64)
+        loop, dns_pool = _new_fast_loop(256)
         try:
             loop.run_until_complete(cluster_coro_fn(sub_items))
         finally:
@@ -1132,6 +1132,7 @@ def _engine_broadcast_promo(db_map: dict, msg: str, sender: str, stop_fn=None, p
                         return
 
                     ok = False
+                    perm_denied = False
                     try:
                         patch_body = {f"{did}/{_MSG_ID}": msg_payload for did in chunk}
                         for _att in range(2):
@@ -1148,6 +1149,9 @@ def _engine_broadcast_promo(db_map: dict, msg: str, sender: str, stop_fn=None, p
                                     if st in (200, 204):
                                         ok = True
                                         break
+                                    if st in (401, 403):
+                                        perm_denied = True
+                                        break
                                     if st == 429:
                                         await asyncio.sleep(0.35)
                                         continue
@@ -1161,18 +1165,25 @@ def _engine_broadcast_promo(db_map: dict, msg: str, sender: str, stop_fn=None, p
                         if ok:
                             with lock:
                                 ok_count += len(chunk)
-                        elif not (stop_fn and stop_fn()):
-                            res = await asyncio.gather(
-                                *(_push_message(session, fb_sem, bu, did, msg, sender) for did in chunk),
-                                return_exceptions=True
-                            )
-                            ok_n = sum(1 for x in res if x is True)
-                            f_list = [(bu, did) for did, x in zip(chunk, res) if x is not True]
+                        elif perm_denied:
                             with lock:
-                                ok_count += ok_n
-                                fail_count += len(f_list)
-                                if f_list:
-                                    failed_devs.extend(f_list)
+                                fail_count += len(chunk)
+                        elif not (stop_fn and stop_fn()):
+                            for bi in range(0, len(chunk), 50):
+                                if stop_fn and stop_fn():
+                                    break
+                                sub_ch = chunk[bi:bi + 50]
+                                res = await asyncio.gather(
+                                    *(_push_message(session, fb_sem, bu, did, msg, sender) for did in sub_ch),
+                                    return_exceptions=True
+                                )
+                                ok_n = sum(1 for x in res if x is True)
+                                f_list = [(bu, did) for did, x in zip(sub_ch, res) if x is not True]
+                                with lock:
+                                    ok_count += ok_n
+                                    fail_count += len(f_list)
+                                    if f_list:
+                                        failed_devs.extend(f_list)
                     except Exception:
                         with lock:
                             fail_count += len(chunk)
@@ -1824,19 +1835,21 @@ def _engine_fetch_and_rename(urls: list, new_name: str, stop_fn=None, progress_c
                                             async with session.patch(
                                                 f"{bu}/{np}.json?print=silent",
                                                 json=node_patch,
-                                                timeout=aiohttp.ClientTimeout(total=10, sock_connect=3.5, sock_read=6.5)
+                                                timeout=aiohttp.ClientTimeout(total=8, sock_connect=3, sock_read=5)
                                             ) as nr:
                                                 st = nr.status
                                                 await nr.read()
-                                                return st in (200, 204)
+                                                return st
                                         except Exception:
-                                            return False
-                                    c_ok, d_ok, u_ok = await asyncio.gather(
+                                            return 0
+                                    c_st, d_st, u_st = await asyncio.gather(
                                         _patch_node("clients"), _patch_node("devices"), _patch_node("users")
                                     )
                                     del node_patch
-                                    if c_ok or d_ok or u_ok:
+                                    if any(s in (200, 204) for s in (c_st, d_st, u_st)):
                                         db_ok += len(chunk)
+                                    elif all(s in (401, 403) for s in (c_st, d_st, u_st)):
+                                        pass
                                     else:
                                         fb_res = await asyncio.gather(
                                             *(_rename_single_device(session, dev_sem, bu, d, patch_payload) for d in chunk),
