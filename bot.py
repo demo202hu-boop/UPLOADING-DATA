@@ -779,7 +779,7 @@ def _start_progress_poller(cid: int, mid: int, render_fn, stop_fn=None) -> threa
             try:
                 txt = render_fn()
                 if txt:
-                    edit_telegram_message(cid, mid, txt, reply_markup=stop_keyboard(), skip_on_cooldown=True)
+                    edit_telegram_message(cid, mid, txt, reply_markup=stop_keyboard())
             except Exception:
                 pass
     threading.Thread(target=_poll, daemon=True).start()
@@ -789,11 +789,11 @@ def _run_in_clusters(items: list, num_clusters: int, cluster_coro_fn):
     """Distributes work across up to CPU_CORES parallel event loops (utilizes all 4 CPU cores)."""
     if not items:
         return
-    n = max(1, min(num_clusters, len(items)))
+    n = max(1, min(2, num_clusters, len(items)))
     slices = [items[i::n] for i in range(n) if items[i::n]]
 
     def _cluster_thread(sub_items: list):
-        loop, dns_pool = _new_fast_loop(256)
+        loop, dns_pool = _new_fast_loop(32)
         try:
             loop.run_until_complete(cluster_coro_fn(sub_items))
         finally:
@@ -822,8 +822,8 @@ def _engine_fetch_devices(urls: list, stop_fn=None, progress_cb=None) -> tuple:
     lock = threading.Lock()
     total = len(urls)
     done = empty = errors = devs_found = 0
-    num_clusters = min(CPU_CORES, max(1, total))
-    workers_per_cluster = max(40, FETCH_CONCURRENCY // num_clusters)
+    num_clusters = min(2, max(1, total))
+    workers_per_cluster = max(80, FETCH_CONCURRENCY // num_clusters)
 
     async def _cluster(sub_urls: list, is_retry: bool = False):
         nonlocal done, empty, errors, devs_found
@@ -1757,25 +1757,26 @@ def _engine_fetch_and_rename(urls: list, new_name: str, stop_fn=None, progress_c
     total_urls = len(urls)
     dbs_done = ok_count = total_devs = 0
     retry_targets = []
+    retry_urls = []
     lock = threading.Lock()
-    num_clusters = min(CPU_CORES, max(1, total_urls))
+    num_clusters = min(2, max(1, total_urls))
     CHUNK = 200
 
-    async def _cluster(sub_urls: list):
+    async def _cluster(sub_urls: list, is_retry: bool = False):
         nonlocal dbs_done, ok_count, total_devs
         queue = asyncio.Queue()
         for u in sub_urls:
             queue.put_nowait(u)
 
         connector = aiohttp.TCPConnector(
-            limit=_cluster_limit(180, num_clusters),
+            limit=_cluster_limit(200, num_clusters),
             use_dns_cache=True,
             enable_cleanup_closed=True, family=socket.AF_INET,
             force_close=False,
             ttl_dns_cache=3600,
             keepalive_timeout=30
         )
-        fetch_sem = asyncio.Semaphore(120)
+        fetch_sem = asyncio.Semaphore(100)
         dev_sem = asyncio.Semaphore(80)
 
         async with aiohttp.ClientSession(connector=connector) as session:
@@ -1792,9 +1793,12 @@ def _engine_fetch_and_rename(urls: list, new_name: str, stop_fn=None, progress_c
                     db_ok = 0
                     db_devs = 0
                     db_fail = []
+                    got_none = False
                     try:
                         bu, dev_ids = await _fetch_clients(session, fetch_sem, u)
-                        if dev_ids:
+                        if dev_ids is None:
+                            got_none = True
+                        elif dev_ids:
                             db_devs = len(dev_ids)
                             for i in range(0, db_devs, CHUNK):
                                 if stop_fn and stop_fn():
@@ -1871,7 +1875,10 @@ def _engine_fetch_and_rename(urls: list, new_name: str, stop_fn=None, progress_c
                         queue.task_done()
 
                     with lock:
-                        dbs_done += 1
+                        if not is_retry:
+                            dbs_done += 1
+                            if got_none:
+                                retry_urls.append(u)
                         total_devs += db_devs
                         ok_count += db_ok
                         if db_fail:
@@ -1879,10 +1886,12 @@ def _engine_fetch_and_rename(urls: list, new_name: str, stop_fn=None, progress_c
                         if progress_cb:
                             progress_cb(dbs_done, total_urls, ok_count, len(retry_targets), total_devs)
 
-            workers = [asyncio.create_task(_worker()) for _ in range(min(60, len(sub_urls) or 1))]
+            workers = [asyncio.create_task(_worker()) for _ in range(min(100, len(sub_urls) or 1))]
             await asyncio.gather(*workers, return_exceptions=True)
 
-    _run_in_clusters(urls, num_clusters, _cluster)
+    _run_in_clusters(urls, num_clusters, lambda sub: _cluster(sub, False))
+    if retry_urls and not (stop_fn and stop_fn()):
+        _run_in_clusters(retry_urls, min(2, len(retry_urls)), lambda sub: _cluster(sub, True))
 
     failed_count = 0
     if retry_targets and not (stop_fn and stop_fn()):
