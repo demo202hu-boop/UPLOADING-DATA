@@ -143,7 +143,7 @@ class _CachedResolver(aiohttp.abc.AbstractResolver):
 
         loop = asyncio.get_running_loop()
         last_err = None
-        for att in range(3):
+        for att in range(2):
             try:
                 infos = await loop.run_in_executor(None, _do_lookup)
                 ips = []
@@ -167,7 +167,7 @@ class _CachedResolver(aiohttp.abc.AbstractResolver):
                     ]
             except Exception as e:
                 last_err = e
-                await asyncio.sleep(0.15 * (att + 1))
+                await asyncio.sleep(0.05)
         raise OSError(f"DNS lookup failed for {host}: {last_err}")
 
     async def close(self):
@@ -907,14 +907,9 @@ def _run_in_clusters(items: list, num_clusters: int, cluster_coro_fn):
 def _engine_fetch_devices(urls: list, stop_fn=None, progress_cb=None) -> tuple:
     """
     Step 1: Fetch all devices in 1 go across all URLs using 4-core parallel clusters.
+    Starts HTTP fetching immediately (on-demand _CachedResolver, no blocking DNS warmup).
     Returns (db_map, active_urls, empty_count, error_count).
     """
-    if urls and not (stop_fn and stop_fn()):
-        _prewarm_dns(
-            urls,
-            (lambda d_h, t_h: progress_cb(0, len(urls), 0, 0, 0, f"DNS Warmup {d_h}/{t_h}")) if progress_cb else None
-        )
-
     db_map = {}
     active_urls = []
     lock = threading.Lock()
