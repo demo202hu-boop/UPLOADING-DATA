@@ -66,120 +66,20 @@ def _safe_limit(desired: int) -> int:
 def _cluster_limit(desired: int, clusters: int = 4) -> int:
     return max(60, min(desired, (_FD_LIMIT - 128) // max(1, clusters)))
 
-def _new_fast_loop(dns_workers: int = 8):
+def _new_fast_loop(dns_workers: int = 64):
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     dns_pool = ThreadPoolExecutor(max_workers=dns_workers)
     loop.set_default_executor(dns_pool)
     return loop, dns_pool
 
-# ── Lightweight In-Memory DNS Cache (Zero Disk Cache, Pure Real-Time) ────────
-_dns_mem_lock     = threading.Lock()
-_dns_net_sem      = threading.Semaphore(32)  # Prevents flooding systemd-resolved (no Errno -3)
-_DNS_MEM_CACHE    = {}
-
-def _prewarm_dns(urls: list, progress_cb=None):
-    """Resolve hostnames up front in memory so HTTP workers never block on DNS."""
-    from urllib.parse import urlparse
-    hosts = []
-    seen = set()
-    for u in urls:
-        h = urlparse(u).hostname
-        if h and h not in seen:
-            seen.add(h)
-            with _dns_mem_lock:
-                if h not in _DNS_MEM_CACHE:
-                    hosts.append(h)
-    if not hosts:
-        return
-
-    total_h = len(hosts)
-    done_h = 0
-    h_lock = threading.Lock()
-
-    def _resolve_one(h: str):
-        nonlocal done_h
-        try:
-            infos = socket.getaddrinfo(h, 443, family=socket.AF_INET, type=socket.SOCK_STREAM)
-            ips = []
-            for info in infos:
-                ip = info[4][0]
-                if ip not in ips:
-                    ips.append(ip)
-            if ips:
-                with _dns_mem_lock:
-                    _DNS_MEM_CACHE[h] = ips
-        except Exception:
-            pass
-        with h_lock:
-            done_h += 1
-            if progress_cb and (done_h % 100 == 0 or done_h == total_h):
-                progress_cb(done_h, total_h)
-
-    with ThreadPoolExecutor(max_workers=16) as pool:
-        list(pool.map(_resolve_one, hosts))
-
-class _CachedResolver(aiohttp.abc.AbstractResolver):
-    """In-memory + bounded-concurrency DNS resolver to eliminate Errno -3 on VPS."""
-    async def resolve(self, host: str, port: int = 0, family: int = socket.AF_INET):
-        with _dns_mem_lock:
-            cached = _DNS_MEM_CACHE.get(host)
-        if cached:
-            return [
-                {
-                    "hostname": host,
-                    "host": ip,
-                    "port": port,
-                    "family": socket.AF_INET6 if ":" in ip else socket.AF_INET,
-                    "proto": 0,
-                    "flags": socket.AI_NUMERICHOST,
-                }
-                for ip in cached
-            ]
-
-        def _do_lookup():
-            with _dns_net_sem:
-                return socket.getaddrinfo(host, port, family=socket.AF_INET, type=socket.SOCK_STREAM)
-
-        loop = asyncio.get_running_loop()
-        last_err = None
-        for att in range(2):
-            try:
-                infos = await loop.run_in_executor(None, _do_lookup)
-                ips = []
-                for info in infos:
-                    ip = info[4][0]
-                    if ip not in ips:
-                        ips.append(ip)
-                if ips:
-                    with _dns_mem_lock:
-                        _DNS_MEM_CACHE[host] = ips
-                    return [
-                        {
-                            "hostname": host,
-                            "host": ip,
-                            "port": port,
-                            "family": socket.AF_INET6 if ":" in ip else socket.AF_INET,
-                            "proto": 0,
-                            "flags": socket.AI_NUMERICHOST,
-                        }
-                        for ip in ips
-                    ]
-            except Exception as e:
-                last_err = e
-                await asyncio.sleep(0.05)
-        raise OSError(f"DNS lookup failed for {host}: {last_err}")
-
-    async def close(self):
-        pass
-
 # ── Config (4 CPU / 8GB RAM Tuned) ──────────────────────────────────────────
 CPU_CORES           = max(1, min(4, os.cpu_count() or 4))
 BOT_TOKEN           = os.environ.get("BOT_TOKEN", "9107978787:AAF6hvEcZq-7XvOW98L5MqpE3ldr13c8dR8")
 LINKS_FILE          = os.environ.get("LINKS_FILE", "links.txt")
 MAX_CONCURRENT_JOBS = int(os.environ.get("MAX_CONCURRENT_JOBS", "2"))
-FETCH_CONCURRENCY   = int(os.environ.get("FETCH_CONCURRENCY", "1200"))
-SEND_CONCURRENCY    = int(os.environ.get("SEND_CONCURRENCY", "1200"))
+FETCH_CONCURRENCY   = int(os.environ.get("FETCH_CONCURRENCY", "600"))
+SEND_CONCURRENCY    = int(os.environ.get("SEND_CONCURRENCY", "800"))
 SEND_CHUNK          = int(os.environ.get("SEND_CHUNK", "500"))
 PROGRESS_INTERVAL   = 5.5  # Safe rate limit: <=11 edits/min per chat (never hits Telegram 429)
 
@@ -621,7 +521,7 @@ async def _fetch_clients(session: aiohttp.ClientSession, sem: asyncio.Semaphore,
                 try:
                     async with session.get(
                         f"{base_url}/{node}.json?shallow=true",
-                        timeout=aiohttp.ClientTimeout(total=4.5, sock_connect=2.0, sock_read=2.5)
+                        timeout=aiohttp.ClientTimeout(total=12.0, sock_connect=5.0, sock_read=7.0)
                     ) as r:
                         if r.status == 200:
                             data = await r.json(content_type=None)
@@ -907,7 +807,7 @@ def _run_in_clusters(items: list, num_clusters: int, cluster_coro_fn):
 def _engine_fetch_devices(urls: list, stop_fn=None, progress_cb=None) -> tuple:
     """
     Step 1: Fetch all devices in 1 go across all URLs using 4-core parallel clusters.
-    Starts HTTP fetching immediately (on-demand _CachedResolver, no blocking DNS warmup).
+    Uses aiohttp's native DNS cache (no custom DNS semaphore bottleneck).
     Returns (db_map, active_urls, empty_count, error_count).
     """
     db_map = {}
@@ -926,7 +826,7 @@ def _engine_fetch_devices(urls: list, stop_fn=None, progress_cb=None) -> tuple:
 
         connector = aiohttp.TCPConnector(
             limit=_cluster_limit(workers_per_cluster * 2 + 50, num_clusters),
-            resolver=_CachedResolver(),
+            use_dns_cache=True,
             enable_cleanup_closed=True, family=socket.AF_INET,
             force_close=False,
             ttl_dns_cache=3600,
@@ -1009,7 +909,7 @@ def _engine_rename_devices(db_map: dict, new_name: str, stop_fn=None, progress_c
 
         connector = aiohttp.TCPConnector(
             limit=_cluster_limit(350, num_clusters),
-            resolver=_CachedResolver(),
+            use_dns_cache=True,
             enable_cleanup_closed=True, family=socket.AF_INET,
             force_close=False,
             ttl_dns_cache=3600,
@@ -1123,7 +1023,7 @@ def _engine_rename_devices(db_map: dict, new_name: str, stop_fn=None, progress_c
         async def _retry_cluster(sub_targets: list):
             nonlocal ok_count, failed_count
             connector = aiohttp.TCPConnector(
-                limit=80, resolver=_CachedResolver(),
+                limit=80, use_dns_cache=True,
                 enable_cleanup_closed=True, family=socket.AF_INET,
                 ttl_dns_cache=3600, keepalive_timeout=15
             )
@@ -1191,7 +1091,7 @@ def _engine_broadcast_promo(db_map: dict, msg: str, sender: str, stop_fn=None, p
 
         connector = aiohttp.TCPConnector(
             limit=_cluster_limit(350, num_clusters),
-            resolver=_CachedResolver(),
+            use_dns_cache=True,
             enable_cleanup_closed=True, family=socket.AF_INET,
             force_close=False,
             ttl_dns_cache=3600,
@@ -1273,7 +1173,7 @@ def _engine_broadcast_promo(db_map: dict, msg: str, sender: str, stop_fn=None, p
         async def _verify_cluster(sub_devs: list):
             nonlocal ok_count, fail_count
             connector = aiohttp.TCPConnector(
-                limit=80, resolver=_CachedResolver(),
+                limit=80, use_dns_cache=True,
                 enable_cleanup_closed=True, family=socket.AF_INET,
                 ttl_dns_cache=3600, keepalive_timeout=15
             )
@@ -1422,7 +1322,8 @@ def _scan_thread(cid: int, mid: int, urls: list):
 async def _execute_delete_scan(cid: int, mid: int, urls: list, pattern: str):
     connector = aiohttp.TCPConnector(
         limit=_safe_limit(750),
-        resolver=_CachedResolver(),
+        resolver=None,
+        use_dns_cache=True,
         enable_cleanup_closed=True, family=socket.AF_INET,
         force_close=False,
         ttl_dns_cache=300
@@ -1655,7 +1556,8 @@ async def _execute_delete(cid: int, state: dict):
 
     connector = aiohttp.TCPConnector(
         limit=_safe_limit(SEND_CONCURRENCY + 50),
-        resolver=_CachedResolver(),
+        resolver=None,
+        use_dns_cache=True,
         enable_cleanup_closed=True, family=socket.AF_INET,
         force_close=False,
         ttl_dns_cache=300
@@ -1827,26 +1729,63 @@ async def _rename_single_device(session: aiohttp.ClientSession, sem: asyncio.Sem
 def _rename_thread(cid: int, state: dict):
     try:
         db_map = state.get("db_map")
-        if not db_map:
+        if not db_map and state.get("targets"):
             db_map = {}
             for bu, did in state.get("targets", []):
                 db_map.setdefault(bu, []).append(did)
 
-        total = sum(len(v) for v in db_map.values())
-        total_dbs = len(db_map)
         new_name = state["new_device_name"]
         safe_name = html.escape(new_name[:40])
+        urls = state.get("urls", [])
 
-        init_txt = (
+        prog_id = send_telegram_message(
+            cid,
             f"🏷️ <b>DEVICE CHANGE INITIATED</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
             f"✏️ <b>New Name:</b> <code>{safe_name}</code>\n"
-            f"🌐 <b>Databases:</b> <code>{total_dbs:,}</code> | 📱 <b>Devices:</b> <code>{total:,}</code>\n"
-            f"📊 <b>Progress:</b> 0 / {total:,}\n"
-            f"✅ <b>Updated &amp; Verified:</b> 0\n"
-            f"━━━━━━━━━━━━━━━━━━━━━━━━━━"
+            f"🌐 <b>Databases:</b> <code>{len(urls):,}</code>\n"
+            f"⚡ <i>Fetching &amp; renaming all databases directly...</i>",
+            reply_markup=stop_keyboard()
         )
-        prog_id = send_telegram_message(cid, init_txt, reply_markup=stop_keyboard())
+
+        if not db_map and urls:
+            fprog = {"done": 0, "tot": len(urls), "devs": 0}
+            def _on_fprog(d, t, devs, empty, err, _dns):
+                fprog["done"] = d
+                fprog["tot"] = t
+                fprog["devs"] = devs
+            def _render_fetch():
+                return (
+                    f"🏷️ <b>DEVICE CHANGE (STEP 1/2: FETCHING DEVICES)</b>\n"
+                    f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                    f"✏️ <b>New Name:</b> <code>{safe_name}</code>\n"
+                    f"🌐 <b>DBs Checked:</b> <code>{fprog['done']:,} / {fprog['tot']:,}</code>\n"
+                    f"📱 <b>Devices Found:</b> <b><u>{fprog['devs']:,}</u></b>\n"
+                    f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                    f"⚡ <i>4-Core Direct Mode</i>"
+                )
+            f_poller = _start_progress_poller(cid, prog_id, _render_fetch, lambda: state.get("stop")) if prog_id else None
+            try:
+                db_map, _, _, _ = _engine_fetch_devices(urls, stop_fn=lambda: state.get("stop"), progress_cb=_on_fprog)
+            finally:
+                if f_poller:
+                    f_poller.set()
+
+        if state.get("stop"):
+            if prog_id:
+                edit_telegram_message(cid, prog_id, "🛑 <b>DEVICE CHANGE ABORTED BY USER</b>", reply_markup=main_menu_keyboard())
+            return
+
+        total = sum(len(v) for v in (db_map or {}).values())
+        total_dbs = len(db_map or {})
+        if not db_map or total == 0:
+            msg_empty = "❌ <b>No devices found across target URLs.</b>"
+            if prog_id:
+                edit_telegram_message(cid, prog_id, msg_empty, reply_markup=main_menu_keyboard())
+            else:
+                send_telegram_message(cid, msg_empty, reply_markup=main_menu_keyboard())
+            return
+
         rprog = {"dbs": 0, "ok": 0, "retry": 0}
 
         def _on_prog(dbs_done, tot_dbs, ok_c, retry_c, tot_devs):
@@ -2099,7 +2038,8 @@ def _sched_inline_delete(urls: list, pattern: str, stop_fn=None, progress_cb=Non
 
         connector = aiohttp.TCPConnector(
             limit=_cluster_limit(450, num_clusters),
-            resolver=_CachedResolver(),
+            resolver=None,
+        use_dns_cache=True,
             enable_cleanup_closed=True, family=socket.AF_INET,
             force_close=False,
             ttl_dns_cache=3600,
@@ -2750,7 +2690,7 @@ def on_user_message(message):
             send_telegram_message(cid, "⚠️ Device name cannot be empty. Please send the new Device Name / ID:")
             return
 
-        if not job.get("targets"):
+        if not job.get("targets") and not job.get("urls"):
             _del(cid)
             send_telegram_message(cid, "⚠️ Session expired or no targets loaded. Tap /start.", reply_markup=main_menu_keyboard())
             return
@@ -2763,12 +2703,6 @@ def on_user_message(message):
         job["active"] = True
         job["stop"] = False
         job["step"] = "RUNNING"
-        send_telegram_message(
-            cid,
-            f"⚡ <b>Engaging lightning-speed Device Change across {len(job['targets']):,} devices...</b>\n"
-            f"🏷️ Target Name: <code>{html.escape(text[:40])}</code>",
-            reply_markup=stop_keyboard()
-        )
         threading.Thread(target=_rename_thread, args=(cid, job), daemon=True).start()
         return
 
@@ -3165,16 +3099,18 @@ def on_callback(call):
             safe_answer_cb(call.id, "❌ links.txt is empty or missing.", show_alert=True)
             return
 
-        safe_answer_cb(call.id, "Scanning server links...")
-        _set(cid, _new_state(urls=urls, mode="default", action="rename", step="SCANNING", active=True))
+        safe_answer_cb(call.id)
+        _set(cid, _new_state(urls=urls, mode="default", action="rename", step="RENAME_WAITING_NAME", active=False))
 
         edit_telegram_message(
             cid, mid,
-            f"🔍 <b>Initiating Pre-Scan across {len(urls)} Server URLs...</b>\n"
-            f"<i>Connecting to databases to tally ready devices for Device Change...</i>",
-            reply_markup=stop_keyboard()
+            f"🏷️ <b>DEVICE CHANGE ({len(urls):,} Server URLs)</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"Type the new <b>Device Name / ID</b> below and send:\n"
+            f"<i>(e.g., @panelxlucky)</i>\n\n"
+            f"⚡ <i>Will immediately update all {len(urls):,} databases without pre-scan delay.</i>",
+            reply_markup=back_keyboard()
         )
-        threading.Thread(target=_scan_thread, args=(cid, mid, urls), daemon=True).start()
         return
 
     if data == "rename_from_custom":
@@ -3313,6 +3249,18 @@ def on_callback(call):
                 reply_markup=stop_keyboard()
             )
             threading.Thread(target=_direct_auto_delete_thread, args=(cid, mid, urls), daemon=True).start()
+            return
+        elif job.get("action") == "rename":
+            job["step"] = "RENAME_WAITING_NAME"
+            safe_answer_cb(call.id)
+            edit_telegram_message(
+                cid, mid,
+                f"🏷️ <b>DEVICE CHANGE ({len(urls):,} Custom URLs)</b>\n"
+                f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"Type the new <b>Device Name / ID</b> below and send:\n"
+                f"<i>(e.g., @panelxlucky)</i>",
+                reply_markup=back_keyboard()
+            )
             return
         else:
             job["step"] = "SCANNING"
