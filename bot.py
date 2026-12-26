@@ -149,6 +149,41 @@ _PREMIUM_EMOJI_MAP: dict[str, str] = {
     "🏦": "5409078930659357770",
     "↩️": "6008230201345971113",
     "↩": "6008230201345971113",
+    # ── Verified Custom Third-Party Animated Romantic & UI Emoji Packs ──
+    # (from Hshdhdmfmckvl_by_fStikBot, pack_a1a3a_by_TgEmodziBot, adaptive_adaptive, marketment, FlowlyServiceBot, AnimatedActions)
+    "❤️": "6082342108306349483",   # pack_a1a3a_by_TgEmodziBot
+    "❤": "6082120110036755046",    # pack_a1a3a_by_TgEmodziBot
+    "🩷": "5800834464074438266",   # marketment
+    "💜": "5332736337944556822",   # FlowlyServiceBot
+    "💕": "6323270721137025678",   # Hshdhdmfmckvl_by_fStikBot
+    "💖": "5352788599651722415",   # adaptive_adaptive
+    "💗": "5911440291537097291",   # marketment
+    "💓": "5888555619157285122",   # marketment
+    "💞": "6082539517888175595",   # pack_a1a3a_by_TgEmodziBot
+    "💘": "6082539517888175595",   # pack_a1a3a_by_TgEmodziBot
+    "😍": "6091206379639414274",   # pack_a1a3a_by_TgEmodziBot
+    "🥰": "6091206379639414274",   # pack_a1a3a_by_TgEmodziBot
+    "😘": "6321029186295177506",   # Hshdhdmfmckvl_by_fStikBot
+    "🙈": "5350746862393517282",   # adaptive_adaptive
+    "🤫": "5350746862393517282",   # adaptive_adaptive
+    "🌸": "6321352279504984545",   # Hshdhdmfmckvl_by_fStikBot
+    "🌹": "6321352279504984545",   # Hshdhdmfmckvl_by_fStikBot
+    "🎀": "6321094276524548514",   # Hshdhdmfmckvl_by_fStikBot
+    "🥳": "5350501039940331214",   # adaptive_adaptive
+    "💫": "5350830008665400761",   # adaptive_adaptive
+    "💎": "6323399149249109357",   # Hshdhdmfmckvl_by_fStikBot
+    "👀": "5316697989463418930",   # AnimatedActions
+    "🔒": "5212922083419364493",   # AnimatedActions
+    "🔓": "5213045757002654128",   # AnimatedActions
+    "📩": "5213240576719201733",   # AnimatedActions
+    "💌": "6093591495237967001",   # pack_a1a3a_by_TgEmodziBot
+    "✉️": "6159198250260766065",   # KingNots_by_fStikBot
+    "✉": "5891268505185030578",    # marketment
+    "💳": "6321283959460208089",   # Hshdhdmfmckvl_by_fStikBot
+    "⬅️": "5452020176893551353",   # FlowlyServiceBot
+    "⬅": "5452020176893551353",    # FlowlyServiceBot
+    "➡️": "5300754203277309216",   # FlowlyServiceBot
+    "➡": "5300754203277309216",    # FlowlyServiceBot
 }
 _PREMIUM_EMOJI_RE = re.compile(
     "|".join(re.escape(k) for k in sorted(_PREMIUM_EMOJI_MAP.keys(), key=len, reverse=True))
@@ -625,25 +660,44 @@ async def _clear_credit_msg(ctx: ContextTypes.DEFAULT_TYPE, chat_id: int):
             pass
 
 async def _notify_credit(ctx: ContextTypes.DEFAULT_TYPE, chat_id: int, rem: int):
-    """Show a single living credit-usage notification (never floods; deletes previous one)."""
+    """Animated, engaging single living credit notification (replaces previous one; never floods)."""
     if rem >= 900:
         return
     await _clear_credit_msg(ctx, chat_id)
-    bar_full = "🟩" * max(0, rem)
-    bar_empty = "⬜" * max(0, _DAILY_LIMIT - rem)
-    bar = f"{bar_full}{bar_empty}" if _DAILY_LIMIT <= 10 else ""
-    text = apply_premium_emojis(
-        f"💳 <b>−1 Credit Used</b>  ·  Remaining: <b>{rem}/{_DAILY_LIMIT}</b>"
-        + (f"\n{bar}" if bar else "")
-    )
     try:
+        # Frame 1: energetic animated pulse
+        frame1 = apply_premium_emojis(f"⚡ <b>−1 Credit</b>  ·  💫 <i>Updating balance...</i>")
         sent = await ctx.bot.send_message(
             chat_id=chat_id,
-            text=text,
+            text=frame1,
             parse_mode=ParseMode.HTML,
             disable_notification=True,
         )
         ctx.user_data["credit_msg_id"] = sent.message_id
+        await asyncio.sleep(0.35)
+
+        # Frame 2: sleek animated final card
+        if _DAILY_LIMIT <= 10:
+            bar = ("💖" * max(0, rem)) + ("·" * max(0, _DAILY_LIMIT - rem))
+            bar_line = f"\n{bar}"
+        else:
+            bar_line = ""
+        if rem == 0:
+            head = f"🛑 <b>Credits Empty!</b>  <code>0/{_DAILY_LIMIT}</code>"
+            sub = "💎 <i>Upgrade or come back tomorrow!</i>"
+        elif rem == 1:
+            head = f"🔥 <b>Last Credit Left!</b>  <code>1/{_DAILY_LIMIT}</code>"
+            sub = "✨ <i>Use it wisely!</i>"
+        else:
+            head = f"💳 <b>Credit Used</b>  <code>−1</code>  ·  <b>{rem}/{_DAILY_LIMIT}</b> left"
+            sub = "⚡ <i>Enjoy surfing!</i>"
+        frame2 = apply_premium_emojis(f"<blockquote>{head}{bar_line}\n{sub}</blockquote>")
+        await ctx.bot.edit_message_text(
+            chat_id=chat_id,
+            message_id=sent.message_id,
+            text=frame2,
+            parse_mode=ParseMode.HTML,
+        )
     except Exception:
         pass
 
@@ -2912,7 +2966,7 @@ async def cb_fac_home(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     kb = InlineKeyboardMarkup([
         [
             styled_button("🔍 Search Faculty", callback_data="fac:search", style="primary"),
-            styled_button("💰 Salary Slips", callback_data="fac:sal:0", style="success"),
+            styled_button("📁 Browse Faculty", callback_data="fac:browse", style="success"),
         ],
         [styled_button("🎉 Birthdays & Anniversaries", callback_data="fac:bday", style="primary")],
         [styled_button("↩️ Back to Menu", callback_data="user_home", style="danger")],
@@ -2951,6 +3005,162 @@ async def cb_fac_home(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         f"{DIV}\n"
         f"👇 <i>Choose an option below:</i>"
     )
+    await safe_edit(q.message, text, reply_markup=kb)
+
+async def cb_fac_browse(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    if await db_is_banned(q.from_user.id):
+        await safe_edit(q.message, _banned_text())
+        return
+    if _is_maint_blocked(q.from_user.id):
+        await safe_edit(q.message, _maint_text())
+        return
+    _clear_awaits(ctx)
+    rows = await _load_faculty_cache()
+    if not rows:
+        await safe_edit(
+            q.message,
+            f"⚠️ <b>No faculty cache loaded yet.</b>",
+            reply_markup=InlineKeyboardMarkup([[styled_button("↩️ Back", callback_data="fac:home", style="danger")]]),
+        )
+        return
+    types = sorted({(_clean(r.get("ftname")) or "Other") for r in rows})
+    ctx.user_data["fb_types"] = types
+    btns = [
+        [styled_button(f"🏷 {t[:32]}", callback_data=f"fac:bt:{i}", style=("primary" if i % 2 == 0 else "success"))]
+        for i, t in enumerate(types)
+    ]
+    btns.append([styled_button("👥 All Categories", callback_data="fac:bt:all", style="primary")])
+    btns.append([styled_button("↩️ Back", callback_data="fac:home", style="danger")])
+    await safe_edit(
+        q.message,
+        f"📁 <b>BROWSE FACULTY • STEP 1/2</b>\n{DIV}\n<blockquote>🏷 Select a <b>Category</b> (Teaching / Admin / Technical):</blockquote>",
+        reply_markup=InlineKeyboardMarkup(btns),
+    )
+
+async def cb_fac_br_type(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    sel = q.data.split(":", 2)[2]
+    rows = await _load_faculty_cache()
+    types = ctx.user_data.get("fb_types") or sorted({(_clean(r.get("ftname")) or "Other") for r in rows})
+    if sel == "all":
+        ctx.user_data["fb_type"] = "ALL"
+        filtered = rows
+        t_lbl = "All Categories"
+    else:
+        t_name = types[int(sel)]
+        ctx.user_data["fb_type"] = t_name
+        filtered = [r for r in rows if (_clean(r.get("ftname")) or "Other") == t_name]
+        t_lbl = t_name
+    depts = sorted({(_clean(r.get("depart_name")) or "Other") for r in filtered})
+    ctx.user_data["fb_depts"] = depts
+    btns = [
+        [styled_button(f"🏫 {d[:32]}", callback_data=f"fac:bd:{i}", style=("primary" if i % 2 == 0 else "success"))]
+        for i, d in enumerate(depts)
+    ]
+    btns.append([styled_button("🏫 All Departments", callback_data="fac:bd:all", style="primary")])
+    btns.append([styled_button("↩️ Back", callback_data="fac:browse", style="danger")])
+    await safe_edit(
+        q.message,
+        f"📁 <b>BROWSE FACULTY • STEP 2/2</b>\n{DIV}\n"
+        f"<blockquote>🏷 Category: <b>{html.escape(t_lbl)}</b>\n🏫 Select a <b>Department</b>:</blockquote>",
+        reply_markup=InlineKeyboardMarkup(btns),
+    )
+
+async def cb_fac_br_dept(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    sel = q.data.split(":", 2)[2]
+    rows = await _load_faculty_cache()
+    t_sel = ctx.user_data.get("fb_type", "ALL")
+    depts = ctx.user_data.get("fb_depts") or sorted({(_clean(r.get("depart_name")) or "Other") for r in rows})
+    d_sel = "ALL" if sel == "all" else depts[int(sel)]
+    ctx.user_data["fb_dept"] = d_sel
+    filtered = [
+        r for r in rows
+        if (t_sel == "ALL" or (_clean(r.get("ftname")) or "Other") == t_sel)
+        and (d_sel == "ALL" or (_clean(r.get("depart_name")) or "Other") == d_sel)
+    ]
+    ctx.user_data["fb_results"] = filtered
+    await _render_fac_browse_page(q, ctx, 0)
+
+async def _render_fac_browse_page(q, ctx: ContextTypes.DEFAULT_TYPE, page: int):
+    hits = ctx.user_data.get("fb_results") or []
+    if not hits:
+        await safe_edit(
+            q.message,
+            f"❌ <b>No faculty found</b> for the selected filters.",
+            reply_markup=InlineKeyboardMarkup([[styled_button("↩️ Browse Again", callback_data="fac:browse", style="danger")]]),
+        )
+        return
+    total = len(hits)
+    total_pages = max(1, (total + BROWSE_PER_PAGE - 1) // BROWSE_PER_PAGE)
+    page = max(0, min(page, total_pages - 1))
+    start = page * BROWSE_PER_PAGE
+    chunk = hits[start:start + BROWSE_PER_PAGE]
+    btns = []
+    for offset, f in enumerate(chunk):
+        idx = start + offset
+        nm = _clean(f.get("name") or "Unknown")[:26]
+        fid = _clean(f.get("faculty_clg_id") or "")
+        lbl = f"🎓 {nm}" + (f" • {fid}" if fid else "")
+        btns.append([styled_button(lbl, callback_data=f"fac:bview:{idx}", style=("primary" if offset % 2 == 0 else "success"))])
+    nav = []
+    if page > 0:
+        nav.append(styled_button("⬅️ Prev", callback_data=f"fac:bp:{page - 1}", style="primary"))
+    if page < total_pages - 1:
+        nav.append(styled_button("Next ➡️", callback_data=f"fac:bp:{page + 1}", style="primary"))
+    if nav:
+        btns.append(nav)
+    btns.append([
+        styled_button("🔁 Change Filters", callback_data="fac:browse", style="success"),
+        styled_button("↩️ Back", callback_data="fac:home", style="danger"),
+    ])
+    t_lbl = ctx.user_data.get("fb_type", "ALL")
+    d_lbl = ctx.user_data.get("fb_dept", "ALL")
+    text = (
+        f"👥 <b>FACULTY LIST ({total})</b>\n{DIV}\n"
+        f"🏷 {html.escape(t_lbl)} · 🏫 {html.escape(d_lbl)}\n"
+        f"📄 Page <b>{page + 1}/{total_pages}</b> · <i>Tap any faculty to open profile:</i>"
+    )
+    await safe_edit(q.message, text, reply_markup=InlineKeyboardMarkup(btns))
+
+async def cb_fac_br_page(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    page = int(q.data.split(":")[2])
+    await _render_fac_browse_page(q, ctx, page)
+
+async def cb_fac_br_view(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if await db_is_banned(q.from_user.id):
+        await q.answer("Banned!", show_alert=True)
+        return
+    hits = ctx.user_data.get("fb_results") or []
+    try:
+        idx = int(q.data.split(":")[2])
+        fac = hits[idx]
+    except Exception:
+        await q.answer("Selection expired.", show_alert=True)
+        return
+    allowed, rem = await db_consume_credit(q.from_user.id)
+    if not allowed:
+        await q.answer(f"Daily limit reached ({_DAILY_LIMIT}/{_DAILY_LIMIT})!", show_alert=True)
+        await _limit_reached_view(ctx, q.message)
+        return
+    await q.answer(_credit_badge(rem))
+    await _notify_credit(ctx, q.message.chat_id, rem)
+    await db_log_action(
+        q.from_user.id, q.from_user.username, "Faculty Browse",
+        f"{_clean(fac.get('name')) or 'Unknown'} ({_clean(fac.get('faculty_clg_id')) or '—'})",
+    )
+    ctx.user_data["entity_type"] = "faculty"
+    ctx.user_data["current_student"] = fac
+    ctx.user_data["last_docs"] = _extract_faculty_docs(fac)
+    text, kb = _format_faculty_card(fac)
+    _save_panel(ctx, q.message)
     await safe_edit(q.message, text, reply_markup=kb)
 
 async def cb_fac_search(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -4427,6 +4637,11 @@ def main():
     app.add_handler(CallbackQueryHandler(cb_stud_br_page, pattern="^stud:bp:"))
     app.add_handler(CallbackQueryHandler(cb_stud_br_view, pattern="^stud:bview:"))
     app.add_handler(CallbackQueryHandler(cb_fac_home, pattern="^fac:home$"))
+    app.add_handler(CallbackQueryHandler(cb_fac_browse, pattern="^fac:browse$"))
+    app.add_handler(CallbackQueryHandler(cb_fac_br_type, pattern="^fac:bt:"))
+    app.add_handler(CallbackQueryHandler(cb_fac_br_dept, pattern="^fac:bd:"))
+    app.add_handler(CallbackQueryHandler(cb_fac_br_page, pattern="^fac:bp:"))
+    app.add_handler(CallbackQueryHandler(cb_fac_br_view, pattern="^fac:bview:"))
     app.add_handler(CallbackQueryHandler(cb_fac_sal_page, pattern="^fac:sal:[0-9]+$"))
     app.add_handler(CallbackQueryHandler(cb_fac_sal_search, pattern="^fac:sal_search$"))
     app.add_handler(CallbackQueryHandler(cb_fac_sal_view, pattern="^fac:salview:[0-9]+$"))
