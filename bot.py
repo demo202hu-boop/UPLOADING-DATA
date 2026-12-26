@@ -40,7 +40,9 @@ CHANNEL_URL = "https://t.me/your_channel"  # replace with your channel link
 TICKETS_PER_PAGE = 5
 
 _MAINTENANCE: bool = False          # cached in memory for 0ms checks
+_FREE_MODE: bool = False            # when True, all users use without credits
 _DAILY_LIMIT: int = 3               # admin-controllable free daily searches
+BROWSE_PER_PAGE = 8
 IST = timezone(timedelta(hours=5, minutes=30))
 USERS_PER_PAGE = 5
 
@@ -225,6 +227,7 @@ async def db_init():
             ("last_reset_date", "TEXT DEFAULT ''"),
             ("plan_name", "TEXT DEFAULT ''"),
             ("plan_expires_at", "INTEGER DEFAULT 0"),
+            ("banned", "INTEGER DEFAULT 0"),
         ]:
             try:
                 await db.execute(f"ALTER TABLE users ADD COLUMN {col} {cdef}")
@@ -259,6 +262,18 @@ async def db_init():
                 value TEXT
             )""")
         await db.execute("""
+            CREATE TABLE IF NOT EXISTS audit_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tg_id INTEGER,
+                username TEXT DEFAULT '',
+                action TEXT,
+                detail TEXT DEFAULT '',
+                date_ist TEXT,
+                ts INTEGER
+            )""")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_audit_date ON audit_logs(date_ist)")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_audit_user ON audit_logs(tg_id)")
+        await db.execute("""
             CREATE TABLE IF NOT EXISTS tickets (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER,
@@ -271,6 +286,64 @@ async def db_init():
                 closed_at INTEGER
             )""")
         await db.commit()
+
+def _fmt_ist(epoch: int) -> str:
+    if not epoch:
+        return "—"
+    return datetime.fromtimestamp(epoch, tz=IST).strftime("%d %b %Y, %I:%M %p IST")
+
+async def db_log_action(tg_id: int, username: str, action: str, detail: str = ""):
+    try:
+        now = int(time.time())
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute(
+                "INSERT INTO audit_logs (tg_id, username, action, detail, date_ist, ts) VALUES (?,?,?,?,?,?)",
+                (tg_id, username or "", action, (detail or "")[:200], _today_ist(), now),
+            )
+            await db.commit()
+    except Exception:
+        pass
+
+async def db_audit_top_today(limit: int = 10) -> tuple[list[dict], int]:
+    today = _today_ist()
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute(
+            "SELECT tg_id, MAX(username) AS username, COUNT(*) AS cnt, MAX(ts) AS last_ts "
+            "FROM audit_logs WHERE date_ist=? GROUP BY tg_id ORDER BY cnt DESC, last_ts DESC LIMIT ?",
+            (today, limit),
+        )
+        rows = [dict(r) for r in await cur.fetchall()]
+        cur2 = await db.execute("SELECT COUNT(*) FROM audit_logs WHERE date_ist=?", (today,))
+        total = (await cur2.fetchone())[0]
+        return rows, total
+
+async def db_audit_recent(offset: int = 0, limit: int = 8) -> tuple[list[dict], int]:
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute(
+            "SELECT * FROM audit_logs ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?",
+            (limit, offset),
+        )
+        rows = [dict(r) for r in await cur.fetchall()]
+        cur2 = await db.execute("SELECT COUNT(*) FROM audit_logs")
+        total = (await cur2.fetchone())[0]
+        return rows, total
+
+async def db_audit_user(tg_id: int, offset: int = 0, limit: int = 8) -> tuple[list[dict], int, int]:
+    today = _today_ist()
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute(
+            "SELECT * FROM audit_logs WHERE tg_id=? ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?",
+            (tg_id, limit, offset),
+        )
+        rows = [dict(r) for r in await cur.fetchall()]
+        cur2 = await db.execute("SELECT COUNT(*) FROM audit_logs WHERE tg_id=?", (tg_id,))
+        total = (await cur2.fetchone())[0]
+        cur3 = await db.execute("SELECT COUNT(*) FROM audit_logs WHERE tg_id=? AND date_ist=?", (tg_id, today))
+        today_cnt = (await cur3.fetchone())[0]
+        return rows, total, today_cnt
 
 async def db_get_setting(key: str, default: str = "") -> str:
     async with aiosqlite.connect(DB_PATH) as db:
@@ -435,9 +508,39 @@ async def db_get_user(tg_id: int) -> dict:
             await db.commit()
         return u
 
-async def db_consume_credit(tg_id: int) -> tuple[bool, int]:
-    """Return (allowed, remaining_after). Admins & active subscribers don't lose credits."""
+async def db_is_banned(tg_id: int) -> bool:
     if is_admin(tg_id):
+        return False
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT banned FROM users WHERE tg_id=?", (tg_id,))
+        row = await cur.fetchone()
+        return bool(row and row[0])
+
+async def db_set_banned(tg_id: int, banned: bool):
+    if is_admin(tg_id):
+        return
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("UPDATE users SET banned=? WHERE tg_id=?", (1 if banned else 0, tg_id))
+        await db.commit()
+
+def _banned_text() -> str:
+    return (
+        f"⛔ <b>ACCESS RESTRICTED</b>\n"
+        f"{DIV}\n"
+        f"<blockquote>🚫 Your account has been banned by the admin.\n"
+        f"If you believe this is a mistake, contact support.</blockquote>"
+    )
+
+def _credit_badge(rem: int) -> str:
+    if rem >= 900:
+        if _FREE_MODE:
+            return "♾ Free Mode"
+        return "⭐ Unlimited"
+    return f"💳 Credits: {rem}/{_DAILY_LIMIT}"
+
+async def db_consume_credit(tg_id: int) -> tuple[bool, int]:
+    """Return (allowed, remaining_after). Admins, active subscribers & Free Mode don't lose credits."""
+    if is_admin(tg_id) or _FREE_MODE:
         return True, 999
     u = await db_get_user(tg_id)
     now = int(time.time())
@@ -636,6 +739,8 @@ async def typing(update, ctx, seconds=1.0):
 def _admin_keyboard():
     maint_label = "🛑 Maintenance: ON" if _MAINTENANCE else "✅ Maintenance: OFF"
     maint_style = "danger" if _MAINTENANCE else "success"
+    free_label = "🟢 Free Mode: ON" if _FREE_MODE else "⚡ Free Mode: OFF"
+    free_style = "success" if _FREE_MODE else "primary"
     return InlineKeyboardMarkup([
         [styled_button("🔑 Login as Admin", callback_data="admin_login", style="primary")],
         [
@@ -650,15 +755,21 @@ def _admin_keyboard():
             styled_button("⭐ Plans & Codes", callback_data="adm:plans", style="primary"),
             styled_button("👥 Manage Users", callback_data="adm:users:0", style="primary"),
         ],
-        [styled_button(f"⚙️ Free Daily Limit: {_DAILY_LIMIT}", callback_data="adm:setlimit", style="primary")],
+        [styled_button("📜 Audit Logs & Top Users", callback_data="adm:audit", style="success")],
+        [
+            styled_button(f"⚙️ Limit: {_DAILY_LIMIT}/day", callback_data="adm:setlimit", style="primary"),
+            styled_button(free_label, callback_data="adm:toggle_free", style=free_style),
+        ],
         [styled_button(maint_label, callback_data="admin_toggle_maint", style=maint_style)],
         [styled_button("↩️ User Menu", callback_data="user_home", style="danger")],
     ])
 
 def _user_keyboard(is_admin_user: bool = False):
     rows = [
-        [styled_button("🔍 Search Student", callback_data="search_student", style="primary")],
-        [styled_button("🎓 Faculty Data", callback_data="fac:home", style="primary")],
+        [
+            styled_button("🎓 Student Data", callback_data="stud:home", style="primary"),
+            styled_button("👥 Faculty Data", callback_data="fac:home", style="success"),
+        ],
         [
             styled_button("⭐ Plans", callback_data="usr:plans", style="success"),
             styled_button("🎟 Redeem Code", callback_data="usr:redeem", style="primary"),
@@ -960,6 +1071,9 @@ def _clear_awaits(ctx: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     u = update.effective_user
+    if await db_is_banned(u.id):
+        await send_rich(update.message, _banned_text())
+        return
     if _is_maint_blocked(u.id):
         await send_rich(update.message, _maint_text())
         return
@@ -972,6 +1086,9 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def cb_user_home(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
+    if await db_is_banned(q.from_user.id):
+        await safe_edit(q.message, _banned_text())
+        return
     if _is_maint_blocked(q.from_user.id):
         await safe_edit(q.message, _maint_text())
         return
@@ -988,15 +1105,268 @@ async def cb_user_home(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     await safe_edit(q.message, text, reply_markup=_user_keyboard(is_admin(q.from_user.id)))
 
-async def cb_search_student(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+async def _limit_reached_view(ctx: ContextTypes.DEFAULT_TYPE, target_msg, is_edit_panel: bool = False, update: Update = None):
+    plans = await db_list_plans()
+    plan_lines = "\n".join(f"• <b>{html.escape(p['name'])}</b> — <code>{html.escape(p['price'])}</code>" for p in plans)
+    text = (
+        f"🛑 <b>DAILY LIMIT REACHED ({_DAILY_LIMIT}/{_DAILY_LIMIT})</b>\n{DIV}\n"
+        f"<blockquote>"
+        f"⏳ Your <b>{_DAILY_LIMIT} free daily credits</b> are over.\n"
+        f"📅 Come back tomorrow for fresh credits, or upgrade below!"
+        f"</blockquote>\n"
+        f"<blockquote>⭐ <b>AVAILABLE PLANS</b>\n{plan_lines}</blockquote>"
+    )
+    kb = InlineKeyboardMarkup([
+        [styled_button("🎟 Redeem Code", callback_data="usr:redeem", style="primary")],
+        [styled_button("💬 Contact Admin", callback_data="sup:home", style="success")],
+        [styled_button("↩️ Menu", callback_data="user_home", style="danger")],
+    ])
+    if is_edit_panel and update:
+        await _edit_panel(ctx, update, text, reply_markup=kb)
+    else:
+        await safe_edit(target_msg, text, reply_markup=kb)
+
+async def cb_stud_home(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
+    if await db_is_banned(q.from_user.id):
+        await safe_edit(q.message, _banned_text())
+        return
     if _is_maint_blocked(q.from_user.id):
         await safe_edit(q.message, _maint_text())
         return
+    _clear_awaits(ctx)
+    _save_panel(ctx, q.message)
+    students = await load_cache()
+    total_txt = f"<b>{len(students)}</b> students indexed" if students else "Ready to search"
+    text = (
+        f"🎓 <b>STUDENT DATA DASHBOARD</b> ⚡\n"
+        f"{DIV}\n"
+        f"<blockquote>📊 {total_txt}\n"
+        f"🔍 Search directly by <b>Name / VID</b> or browse by <b>Branch → Year → Gender</b>.</blockquote>\n"
+        f"{DIV}\n"
+        f"👇 <i>Choose an option below:</i>"
+    )
+    kb = InlineKeyboardMarkup([
+        [
+            styled_button("🔍 Search Name/VID", callback_data="search_student", style="primary"),
+            styled_button("📁 Browse Data", callback_data="stud:browse", style="success"),
+        ],
+        [styled_button("↩️ Back to Menu", callback_data="user_home", style="danger")],
+    ])
+    if q.message.photo or q.message.document:
+        try:
+            await q.message.delete()
+        except Exception:
+            pass
+        sent = await send_rich(q.message, text, reply_markup=kb)
+        _save_panel(ctx, sent)
+        return
+    await safe_edit(q.message, text, reply_markup=kb)
+
+async def cb_stud_browse(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    if await db_is_banned(q.from_user.id):
+        await safe_edit(q.message, _banned_text())
+        return
+    if _is_maint_blocked(q.from_user.id):
+        await safe_edit(q.message, _maint_text())
+        return
+    _clear_awaits(ctx)
+    students = await load_cache()
+    if not students:
+        await safe_edit(
+            q.message,
+            f"⚠️ <b>No student cache loaded yet.</b>\n<i>Try searching first to build the cache.</i>",
+            reply_markup=InlineKeyboardMarkup([[styled_button("↩️ Back", callback_data="stud:home", style="danger")]]),
+        )
+        return
+    branches = sorted({(_clean(s.get("bname")) or "Other") for s in students})
+    ctx.user_data["br_branches"] = branches
+    rows = [
+        [styled_button(f"🏫 {b[:32]}", callback_data=f"stud:br:{i}", style=("primary" if i % 2 == 0 else "success"))]
+        for i, b in enumerate(branches)
+    ]
+    rows.append([styled_button("👥 All Branches", callback_data="stud:br:all", style="primary")])
+    rows.append([styled_button("↩️ Back", callback_data="stud:home", style="danger")])
+    await safe_edit(
+        q.message,
+        f"📁 <b>BROWSE STUDENTS • STEP 1/3</b>\n{DIV}\n<blockquote>🏫 Select a <b>Branch</b>:</blockquote>",
+        reply_markup=InlineKeyboardMarkup(rows),
+    )
+
+async def cb_stud_br_branch(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    sel = q.data.split(":", 2)[2]
+    students = await load_cache()
+    branches = ctx.user_data.get("br_branches") or sorted({(_clean(s.get("bname")) or "Other") for s in students})
+    if sel == "all":
+        ctx.user_data["br_branch"] = "ALL"
+        filtered = students
+        b_label = "All Branches"
+    else:
+        b_name = branches[int(sel)]
+        ctx.user_data["br_branch"] = b_name
+        filtered = [s for s in students if (_clean(s.get("bname")) or "Other") == b_name]
+        b_label = b_name
+    years = sorted({(_clean(s.get("academic_year")) or "Unknown") for s in filtered}, reverse=True)
+    ctx.user_data["br_years"] = years
+    rows = [
+        [styled_button(f"📅 {y}", callback_data=f"stud:yr:{i}", style=("primary" if i % 2 == 0 else "success"))]
+        for i, y in enumerate(years)
+    ]
+    rows.append([styled_button("📅 All Years", callback_data="stud:yr:all", style="primary")])
+    rows.append([styled_button("↩️ Back", callback_data="stud:browse", style="danger")])
+    await safe_edit(
+        q.message,
+        f"📁 <b>BROWSE STUDENTS • STEP 2/3</b>\n{DIV}\n"
+        f"<blockquote>🏫 Branch: <b>{html.escape(b_label)}</b>\n📅 Select an <b>Academic Year</b>:</blockquote>",
+        reply_markup=InlineKeyboardMarkup(rows),
+    )
+
+async def cb_stud_br_year(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    sel = q.data.split(":", 2)[2]
+    years = ctx.user_data.get("br_years") or []
+    if sel == "all":
+        ctx.user_data["br_year"] = "ALL"
+        y_label = "All Years"
+    else:
+        y_name = years[int(sel)]
+        ctx.user_data["br_year"] = y_name
+        y_label = y_name
+    b_label = ctx.user_data.get("br_branch", "ALL")
+    rows = [
+        [
+            styled_button("👤 Male", callback_data="stud:gn:0", style="primary"),
+            styled_button("👤 Female", callback_data="stud:gn:1", style="success"),
+        ],
+        [styled_button("👥 All Genders", callback_data="stud:gn:all", style="primary")],
+        [styled_button("↩️ Back", callback_data="stud:browse", style="danger")],
+    ]
+    await safe_edit(
+        q.message,
+        f"📁 <b>BROWSE STUDENTS • STEP 3/3</b>\n{DIV}\n"
+        f"<blockquote>🏫 Branch: <b>{html.escape(b_label)}</b>\n"
+        f"📅 Year: <b>{html.escape(y_label)}</b>\n"
+        f"✨ Select <b>Gender</b>:</blockquote>",
+        reply_markup=InlineKeyboardMarkup(rows),
+    )
+
+async def cb_stud_br_gender(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    gn = q.data.split(":", 2)[2]
+    ctx.user_data["br_gender"] = gn
+    students = await load_cache()
+    b_sel = ctx.user_data.get("br_branch", "ALL")
+    y_sel = ctx.user_data.get("br_year", "ALL")
+    filtered = [
+        s for s in students
+        if (b_sel == "ALL" or (_clean(s.get("bname")) or "Other") == b_sel)
+        and (y_sel == "ALL" or (_clean(s.get("academic_year")) or "Unknown") == y_sel)
+        and (gn == "all" or str(s.get("gender_id")) == gn)
+    ]
+    ctx.user_data["br_results"] = filtered
+    await _render_browse_page(q, ctx, 0)
+
+async def _render_browse_page(q, ctx: ContextTypes.DEFAULT_TYPE, page: int):
+    hits = ctx.user_data.get("br_results") or []
+    if not hits:
+        await safe_edit(
+            q.message,
+            f"❌ <b>No students found</b> for the selected filters.",
+            reply_markup=InlineKeyboardMarkup([[styled_button("↩️ Browse Again", callback_data="stud:browse", style="danger")]]),
+        )
+        return
+    total = len(hits)
+    total_pages = max(1, (total + BROWSE_PER_PAGE - 1) // BROWSE_PER_PAGE)
+    page = max(0, min(page, total_pages - 1))
+    start = page * BROWSE_PER_PAGE
+    chunk = hits[start:start + BROWSE_PER_PAGE]
+    rows = []
+    for offset, s in enumerate(chunk):
+        idx = start + offset
+        nm = _clean(s.get("name") or "Unknown")[:26]
+        vid = _clean(s.get("stud_clg_id") or "")
+        lbl = f"🎓 {nm}" + (f" • {vid}" if vid else "")
+        rows.append([styled_button(lbl, callback_data=f"stud:bview:{idx}", style=("primary" if offset % 2 == 0 else "success"))])
+    nav = []
+    if page > 0:
+        nav.append(styled_button("⬅️ Prev", callback_data=f"stud:bp:{page - 1}", style="primary"))
+    if page < total_pages - 1:
+        nav.append(styled_button("Next ➡️", callback_data=f"stud:bp:{page + 1}", style="primary"))
+    if nav:
+        rows.append(nav)
+    rows.append([
+        styled_button("🔁 Change Filters", callback_data="stud:browse", style="success"),
+        styled_button("↩️ Back", callback_data="stud:home", style="danger"),
+    ])
+    b_lbl = ctx.user_data.get("br_branch", "ALL")
+    y_lbl = ctx.user_data.get("br_year", "ALL")
+    g_map = {"0": "Male", "1": "Female", "all": "All"}
+    g_lbl = g_map.get(ctx.user_data.get("br_gender", "all"), "All")
+    text = (
+        f"🎓 <b>STUDENT LIST ({total})</b>\n{DIV}\n"
+        f"🏫 {html.escape(b_lbl)} · 📅 {html.escape(y_lbl)} · {g_lbl}\n"
+        f"📄 Page <b>{page + 1}/{total_pages}</b> · <i>Tap any student to open profile:</i>"
+    )
+    await safe_edit(q.message, text, reply_markup=InlineKeyboardMarkup(rows))
+
+async def cb_stud_br_page(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    page = int(q.data.split(":")[2])
+    await _render_browse_page(q, ctx, page)
+
+async def cb_stud_br_view(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if await db_is_banned(q.from_user.id):
+        await q.answer("Banned!", show_alert=True)
+        return
+    hits = ctx.user_data.get("br_results") or []
+    try:
+        idx = int(q.data.split(":")[2])
+        s = hits[idx]
+    except Exception:
+        await q.answer("Selection expired.", show_alert=True)
+        return
+    allowed, rem = await db_consume_credit(q.from_user.id)
+    if not allowed:
+        await q.answer(f"Daily limit reached ({_DAILY_LIMIT}/{_DAILY_LIMIT})!", show_alert=True)
+        await _limit_reached_view(ctx, q.message)
+        return
+    await q.answer(_credit_badge(rem))
+    await db_log_action(
+        q.from_user.id, q.from_user.username, "Student Browse",
+        f"{_clean(s.get('name')) or 'Unknown'} ({_clean(s.get('stud_clg_id')) or '—'})",
+    )
+    ctx.user_data["entity_type"] = "student"
+    ctx.user_data["current_student"] = s
+    ctx.user_data["last_docs"] = _extract_docs(s)
+    page = idx // BROWSE_PER_PAGE
+    back_cb = f"stud:bp:{page}"
+    ctx.user_data["current_back"] = back_cb
+    text, kb = format_student_tab(s, "overview", back_cb)
+    _save_panel(ctx, q.message)
+    await safe_edit(q.message, text, reply_markup=kb, disable_web_page_preview=True)
+
+async def cb_search_student(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    if await db_is_banned(q.from_user.id):
+        await safe_edit(q.message, _banned_text())
+        return
+    if _is_maint_blocked(q.from_user.id):
+        await safe_edit(q.message, _maint_text())
+        return
+    _clear_awaits(ctx)
     ctx.user_data["awaiting_search"] = True
     _save_panel(ctx, q.message)
-    back_kb = InlineKeyboardMarkup([[styled_button("↩️ Back to Menu", callback_data="user_home", style="danger")]])
+    back_kb = InlineKeyboardMarkup([[styled_button("↩️ Back", callback_data="stud:home", style="danger")]])
     text = (
         f"🔍 <b>SEARCH STUDENT</b> ⚡\n"
         f"{DIV}\n"
@@ -1020,12 +1390,29 @@ async def cb_search_student(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def cb_user_status(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
+    uid = q.from_user.id
+    if await db_is_banned(uid):
+        await safe_edit(q.message, _banned_text())
+        return
     back_kb = InlineKeyboardMarkup([[styled_button("↩️ Back to Menu", callback_data="user_home", style="primary")]])
+    u = await db_get_user(uid)
+    now = int(time.time())
+    exp = int(u.get("plan_expires_at") or 0)
+    if is_admin(uid):
+        cred_line = "👑 <b>Plan:</b> Admin (Unlimited)"
+    elif _FREE_MODE:
+        cred_line = "♾ <b>Mode:</b> Free for All (No credits needed!)"
+    elif exp > now:
+        cred_line = f"⭐ <b>Plan:</b> {html.escape(u.get('plan_name') or 'Active')} ({cookie_status(exp)})"
+    else:
+        used = int(u.get("daily_used") or 0)
+        rem = max(0, _DAILY_LIMIT - used)
+        cred_line = f"💳 <b>Credits Today:</b> <code>{rem}/{_DAILY_LIMIT}</code> remaining"
     cookie = await db_get_cookie()
-    if not cookie or cookie["expires_at"] <= int(time.time()):
+    if not cookie or cookie["expires_at"] <= now:
         await safe_edit(
             q.message,
-            f"❌ <b>SYSTEM OFFLINE</b>\n{DIV}\n<i>Service is temporarily unavailable. Please try again later.</i>",
+            f"❌ <b>SYSTEM OFFLINE</b>\n{DIV}\n<blockquote>{cred_line}</blockquote>\n<i>Service is temporarily unavailable. Please try again later.</i>",
             reply_markup=back_kb,
         )
         return
@@ -1034,7 +1421,8 @@ async def cb_user_status(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         f"✅ <b>SYSTEM ONLINE</b>\n"
         f"{DIV}\n"
         f"<blockquote>"
-        f"⚡ All search services are running smoothly."
+        f"⚡ All search services are running smoothly.\n"
+        f"{cred_line}"
         f"</blockquote>",
         reply_markup=back_kb,
     )
@@ -1446,6 +1834,13 @@ def _sanitize_query(raw: str) -> str:
 async def handle_search(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     try:
         u = update.effective_user
+        if await db_is_banned(u.id):
+            try:
+                await update.message.delete()
+            except Exception:
+                pass
+            await _edit_panel(ctx, update, _banned_text())
+            return
         if _is_maint_blocked(u.id):
             try:
                 await update.message.delete()
@@ -1454,14 +1849,12 @@ async def handle_search(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await _edit_panel(ctx, update, _maint_text())
             return
 
+        raw_text = (update.message.text or "").strip()
+
         # ── User searching faculty salary slip by Name or Emp Code ──
         if ctx.user_data.get("awaiting_fac_sal_search"):
-            if _is_maint_blocked(u.id):
-                ctx.user_data["awaiting_fac_sal_search"] = False
-                await _edit_panel(ctx, update, _maint_text())
-                return
             ctx.user_data["awaiting_fac_sal_search"] = False
-            sq = (raw_text or "").strip().lower()
+            sq = raw_text.lower()
             try:
                 await update.message.delete()
             except Exception:
@@ -1473,6 +1866,11 @@ async def handle_search(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                     reply_markup=InlineKeyboardMarkup([[styled_button("↩️ Back", callback_data="fac:sal:0", style="danger")]]),
                 )
                 return
+            allowed, rem = await db_consume_credit(u.id)
+            if not allowed:
+                await _limit_reached_view(ctx, None, is_edit_panel=True, update=update)
+                return
+            await db_log_action(u.id, u.username, "Salary Slip Search", raw_text)
             month_code, slips = await _fetch_latest_salary_slips()
             if not slips:
                 await _edit_panel(
@@ -1495,9 +1893,10 @@ async def handle_search(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                     ]),
                 )
                 return
+            note = f"<i>{_credit_badge(rem)}</i>\n" if rem < 900 else ""
             if len(hits) == 1:
                 text, kb = _format_salary_card(hits[0][1], back_cb="fac:sal:0")
-                await _edit_panel(ctx, update, text, reply_markup=kb)
+                await _edit_panel(ctx, update, note + text, reply_markup=kb)
                 return
             rows = []
             for idx, r in hits[:15]:
@@ -1510,14 +1909,14 @@ async def handle_search(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             ])
             await _edit_panel(
                 ctx, update,
-                f"💰 <b>{len(hits)} Matches</b> in <b>{html.escape(month_code)}</b>\n{DIV}\n👇 <i>Select a faculty member:</i>",
+                f"{note}💰 <b>{len(hits)} Matches</b> in <b>{html.escape(month_code)}</b>\n{DIV}\n👇 <i>Select a faculty member:</i>",
                 reply_markup=InlineKeyboardMarkup(rows),
             )
             return
 
         # ── User searching faculty profile by Name (or ID) ──
         if ctx.user_data.get("awaiting_fac_search"):
-            fq = (update.message.text or "").strip()
+            fq = raw_text
             try:
                 await update.message.delete()
             except Exception:
@@ -1527,7 +1926,7 @@ async def handle_search(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 await _edit_panel(
                     ctx, update,
                     "⚠️ <i>Please enter at least 2 letters of the faculty name.</i>",
-                    reply_markup=InlineKeyboardMarkup([[styled_button("↩️ Back", callback_data="user_home", style="danger")]]),
+                    reply_markup=InlineKeyboardMarkup([[styled_button("↩️ Back", callback_data="fac:home", style="danger")]]),
                 )
                 return
             rows = await _load_faculty_cache()
@@ -1538,18 +1937,24 @@ async def handle_search(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                     ctx, update,
                     f"❌ <b>No faculty found</b> for <code>{html.escape(fq)}</code>.",
                     reply_markup=InlineKeyboardMarkup([
-                        [styled_button("🎓 Search Another", callback_data="fac:search", style="success")],
-                        [styled_button("↩️ Menu", callback_data="user_home", style="danger")],
+                        [styled_button("🔍 Search Another", callback_data="fac:search", style="success")],
+                        [styled_button("↩️ Back", callback_data="fac:home", style="danger")],
                     ]),
                 )
                 return
+            allowed, rem = await db_consume_credit(u.id)
+            if not allowed:
+                await _limit_reached_view(ctx, None, is_edit_panel=True, update=update)
+                return
+            await db_log_action(u.id, u.username, "Faculty Search", fq)
+            note = f"<i>{_credit_badge(rem)}</i>\n" if rem < 900 else ""
             if len(hits) == 1:
                 fac = hits[0]
                 ctx.user_data["entity_type"] = "faculty"
                 ctx.user_data["current_student"] = fac
                 ctx.user_data["last_docs"] = _extract_faculty_docs(fac)
                 text, kb = _format_faculty_card(fac)
-                await _edit_panel(ctx, update, text, reply_markup=kb)
+                await _edit_panel(ctx, update, note + text, reply_markup=kb)
                 return
             ctx.user_data["last_fac_hits"] = hits[:15]
             btns = []
@@ -1880,6 +2285,10 @@ async def handle_search(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             )
             return
 
+        # Only handle student search if the user explicitly tapped Search Student
+        if not ctx.user_data.get("awaiting_search"):
+            return
+
         query = _sanitize_query(update.message.text or "")
         try:
             await update.message.delete()
@@ -1945,6 +2354,7 @@ async def handle_search(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         credit_note = ""
         if rem < 900:
             credit_note = f"⚡ <i>1 search credit used · Remaining today: <b>{rem}/{_DAILY_LIMIT}</b></i>\n"
+        await db_log_action(u.id, u.username, "Student Search", query)
 
         if len(hits) == 1:
             s = hits[0]
@@ -2224,9 +2634,11 @@ async def cb_fac_home(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     _clear_awaits(ctx)
     _save_panel(ctx, q.message)
     kb = InlineKeyboardMarkup([
-        [styled_button("🔍 Search Faculty", callback_data="fac:search", style="primary")],
-        [styled_button("💰 Salary Slips", callback_data="fac:sal:0", style="success")],
-        [styled_button("🎉 Birthdays & Anniversaries", callback_data="fac:bday", style="success")],
+        [
+            styled_button("🔍 Search Faculty", callback_data="fac:search", style="primary"),
+            styled_button("💰 Salary Slips", callback_data="fac:sal:0", style="success"),
+        ],
+        [styled_button("🎉 Birthdays & Anniversaries", callback_data="fac:bday", style="primary")],
         [styled_button("↩️ Back to Menu", callback_data="user_home", style="danger")],
     ])
     today_iso = _today_ist()
@@ -2340,8 +2752,10 @@ async def cb_fac_bday(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             reply_markup=kb,
         )
         return
-    blocks = []
-    for r in rows[:10]:
+    today_iso = _today_ist()
+    today_blocks = []
+    upcoming_blocks = []
+    for r in rows[:15]:
         occ = html.escape(_clean(r.get("occasion")) or "Occasion")
         is_bday = "birth" in occ.lower()
         icon = "🎉" if is_bday else "⭐"
@@ -2349,17 +2763,29 @@ async def cb_fac_bday(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         nm = html.escape(_clean(r.get("name")))
         yrs = _calc_years(r.get("source_date"), r.get("date")) if not is_bday else 0
         occ_txt = f"{occ} · <b>{yrs} yr{'s' if yrs != 1 else ''}</b>" if yrs else occ
-        blocks.append(
-            f"{icon} <b>{nm}</b>\n"
-            f"📅 <code>{dt}</code> — {occ_txt}"
+        if str(r.get("date") or "").startswith(today_iso):
+            today_blocks.append(
+                f"🟢✨ <b>TODAY — {nm}</b> 🥳\n"
+                f"{icon} <b>{occ_txt}</b> · <code>{dt}</code>"
+            )
+        elif len(upcoming_blocks) < 10:
+            upcoming_blocks.append(
+                f"{icon} <b>{nm}</b>\n"
+                f"📅 <code>{dt}</code> — {occ_txt}"
+            )
+    parts = [f"🎉 <b>FACULTY BIRTHDAYS & ANNIVERSARIES</b> ✨\n{DIV}"]
+    if today_blocks:
+        parts.append(
+            f"🟢 <b>✨ CELEBRATING TODAY ✨</b>\n"
+            f"<blockquote>" + "\n\n".join(today_blocks) + "</blockquote>"
         )
-    text = (
-        f"🎉 <b>UPCOMING FACULTY OCCASIONS</b> ✨\n"
-        f"{DIV}\n"
-        f"<blockquote>" + "\n\n".join(blocks) + "</blockquote>\n"
-        f"{DIV}\n"
-        f"👇 <i>Top 10 upcoming · Tap Search to find any faculty by name.</i>"
-    )
+    if upcoming_blocks:
+        parts.append(
+            f"📅 <b>UPCOMING OCCASIONS</b>\n"
+            f"<blockquote>" + "\n\n".join(upcoming_blocks) + "</blockquote>"
+        )
+    parts.append(f"{DIV}\n👇 <i>Tap Search to find any faculty by name.</i>")
+    text = "\n".join(parts)
     await safe_edit(q.message, text, reply_markup=kb)
 
 async def cb_fac_bday_search(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -2558,18 +2984,31 @@ async def cb_fac_sal_search(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 async def cb_fac_sal_view(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    await q.answer()
+    if await db_is_banned(q.from_user.id):
+        await q.answer("Banned!", show_alert=True)
+        return
     try:
         idx = int(q.data.split(":")[2])
     except Exception:
-        await safe_edit(q.message, "⚠️ <b>Selection expired.</b>")
+        await q.answer("Selection expired.", show_alert=True)
         return
+    allowed, rem = await db_consume_credit(q.from_user.id)
+    if not allowed:
+        await q.answer(f"Daily limit reached ({_DAILY_LIMIT}/{_DAILY_LIMIT})!", show_alert=True)
+        await _limit_reached_view(ctx, q.message)
+        return
+    await q.answer(_credit_badge(rem))
     _, slips = await _fetch_latest_salary_slips()
     if not slips or idx < 0 or idx >= len(slips):
         await safe_edit(q.message, "⚠️ <b>Salary slip not found — please refresh.</b>")
         return
+    r = slips[idx]
+    await db_log_action(
+        q.from_user.id, q.from_user.username, "Salary Slip View",
+        f"{_clean(r.get('name')) or 'Unknown'} ({_clean(r.get('emp_code')) or '—'})",
+    )
     page = idx // SALARY_PER_PAGE
-    text, kb = _format_salary_card(slips[idx], back_cb=f"fac:sal:{page}")
+    text, kb = _format_salary_card(r, back_cb=f"fac:sal:{page}")
     _save_panel(ctx, q.message)
     await safe_edit(q.message, text, reply_markup=kb)
 
@@ -2582,6 +3021,10 @@ async def cb_fac_sal_for(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not match:
         await q.answer(f"No salary slip found for {emp_code.upper()} in {month_code or 'latest month'}.", show_alert=True)
         return
+    await db_log_action(
+        q.from_user.id, q.from_user.username, "Salary Slip (from Faculty Profile)",
+        f"{_clean(match.get('name')) or 'Unknown'} ({_clean(match.get('emp_code')) or '—'})",
+    )
     text, kb = _format_salary_card(match, back_cb="fac:back")
     _save_panel(ctx, q.message)
     await safe_edit(q.message, text, reply_markup=kb)
@@ -2710,7 +3153,11 @@ async def cb_admin_plans(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     _clear_awaits(ctx)
     plans = await db_list_plans()
+    free_label = "🟢 Free Mode: ON (No Credits)" if _FREE_MODE else "⚡ Free Mode: OFF (Credits ON)"
+    free_style = "success" if _FREE_MODE else "primary"
     rows = [
+        [styled_button(free_label, callback_data="adm:toggle_free", style=free_style)],
+    ] + [
         [styled_button(f"⭐ {p['name']} • {p['price']}", callback_data=f"adm:plan:{p['id']}", style="primary")]
         for p in plans
     ]
@@ -2786,23 +3233,21 @@ async def cb_admin_setlimit(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         reply_markup=InlineKeyboardMarkup([[styled_button("↩️ Cancel", callback_data="admin_home", style="danger")]]),
     )
 
-async def cb_admin_users(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    q = update.callback_query
-    await q.answer()
-    if not is_admin(q.from_user.id):
-        return
-    page = int(q.data.split(":")[2])
+async def _render_admin_users(q, page: int):
     rows, total = await db_list_users(offset=page * USERS_PER_PAGE, limit=USERS_PER_PAGE)
     now = int(time.time())
     blocks = []
     btns = []
     for r in rows:
         exp = int(r.get("plan_expires_at") or 0)
+        is_banned = bool(r.get("banned"))
+        ban_badge = " · 🚫 <b>BANNED</b>" if is_banned else ""
         status = f"⭐ {html.escape(r.get('plan_name') or 'Plan')} ({cookie_status(exp)})" if exp > now else f"⚡ Free ({r.get('daily_used') or 0}/{_DAILY_LIMIT})"
-        blocks.append(f"<blockquote>👤 {_fmt_user_link(r['tg_id'], r.get('username') or '')}\n{status}</blockquote>")
+        blocks.append(f"<blockquote>👤 {_fmt_user_link(r['tg_id'], r.get('username') or '')}{ban_badge}\n{status}</blockquote>")
         btns.append([
             styled_button(f"➕7D {r['tg_id']}", callback_data=f"adm:grant:{r['tg_id']}:7:{page}", style="success"),
-            styled_button(f"🛑 Revoke", callback_data=f"adm:grant:{r['tg_id']}:0:{page}", style="danger"),
+            styled_button("🛑 Revoke", callback_data=f"adm:grant:{r['tg_id']}:0:{page}", style="danger"),
+            styled_button("✅ Unban" if is_banned else "🚫 Ban", callback_data=f"adm:ban:{r['tg_id']}:{0 if is_banned else 1}:{page}", style=("success" if is_banned else "danger")),
         ])
     nav = []
     if page > 0:
@@ -2818,16 +3263,139 @@ async def cb_admin_users(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         reply_markup=InlineKeyboardMarkup(btns),
     )
 
-async def cb_admin_user_grant(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+async def cb_admin_users(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    await q.answer("Updated!")
+    await q.answer()
     if not is_admin(q.from_user.id):
         return
+    page = int(q.data.split(":")[2])
+    await _render_admin_users(q, page)
+
+async def cb_admin_user_grant(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not is_admin(q.from_user.id):
+        await q.answer()
+        return
     _, _, uid_s, days_s, page_s = q.data.split(":")
-    uid, days = int(uid_s), int(days_s)
+    uid, days, page = int(uid_s), int(days_s), int(page_s)
     await db_grant_plan(uid, f"{days}D Access" if days else "", days)
-    q.data = f"adm:users:{page_s}"
-    await cb_admin_users(update, ctx)
+    await q.answer("Plan revoked!" if days == 0 else f"Granted {days}D access!")
+    await _render_admin_users(q, page)
+
+async def cb_admin_user_ban(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not is_admin(q.from_user.id):
+        await q.answer()
+        return
+    _, _, uid_s, flag_s, page_s = q.data.split(":")
+    uid, flag, page = int(uid_s), bool(int(flag_s)), int(page_s)
+    await db_set_banned(uid, flag)
+    await q.answer("User banned!" if flag else "User unbanned!")
+    await _render_admin_users(q, page)
+
+async def cb_admin_toggle_free(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    global _FREE_MODE
+    q = update.callback_query
+    if not is_admin(q.from_user.id):
+        await q.answer()
+        return
+    _FREE_MODE = not _FREE_MODE
+    await db_set_setting("free_mode", "1" if _FREE_MODE else "0")
+    await q.answer("Free Mode ON — no credits needed!" if _FREE_MODE else "Free Mode OFF — credits active!")
+    if q.message.text and "SUBSCRIPTION PLANS" in q.message.text:
+        await cb_admin_plans(update, ctx)
+    else:
+        await cb_admin_home(update, ctx)
+
+async def cb_admin_audit(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    if not is_admin(q.from_user.id):
+        return
+    top, total_today = await db_audit_top_today(10)
+    today_lbl = _today_ist()
+    blocks = []
+    btns = []
+    for i, r in enumerate(top, 1):
+        ulnk = _fmt_user_link(r["tg_id"], r.get("username") or "")
+        blocks.append(f"{i}. {ulnk}\n   📊 <b>{r['cnt']}</b> actions · Last: <code>{_fmt_ist(r['last_ts'])}</code>")
+        short = f"@{r['username']}" if r.get("username") else str(r["tg_id"])
+        btns.append([styled_button(f"👁 {short[:20]} ({r['cnt']} today)", callback_data=f"adm:audusr:{r['tg_id']}:0", style="primary")])
+    btns.append([styled_button("🕒 Recent Activity (All Users)", callback_data="adm:audrec:0", style="success")])
+    btns.append([styled_button("↩️ Admin Panel", callback_data="admin_home", style="danger")])
+    body = "<blockquote>" + "\n\n".join(blocks) + "</blockquote>" if blocks else "<blockquote><i>No activity recorded today yet.</i></blockquote>"
+    await safe_edit(
+        q.message,
+        f"📜 <b>AUDIT LOGS • TODAY ({today_lbl})</b>\n"
+        f"{DIV}\n"
+        f"⚡ Total searches/actions today: <b>{total_today}</b>\n\n"
+        f"🏆 <b>TOP USERS TODAY</b>\n{body}\n"
+        f"👇 <i>Tap a user to inspect every search & timestamp:</i>",
+        reply_markup=InlineKeyboardMarkup(btns),
+    )
+
+async def cb_admin_audit_recent(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    if not is_admin(q.from_user.id):
+        return
+    page = int(q.data.split(":")[2])
+    per_page = 8
+    rows, total = await db_audit_recent(offset=page * per_page, limit=per_page)
+    total_pages = max(1, (total + per_page - 1) // per_page)
+    blocks = []
+    for r in rows:
+        ulnk = _fmt_user_link(r["tg_id"], r.get("username") or "")
+        det = f"\n   🔎 <code>{html.escape(r['detail'])}</code>" if r.get("detail") else ""
+        blocks.append(f"<blockquote>{ulnk}\n   📌 <b>{html.escape(r['action'])}</b>{det}\n   🕒 <code>{_fmt_ist(r['ts'])}</code></blockquote>")
+    btns = []
+    nav = []
+    if page > 0:
+        nav.append(styled_button("⬅️ Prev", callback_data=f"adm:audrec:{page - 1}", style="primary"))
+    if page < total_pages - 1:
+        nav.append(styled_button("Next ➡️", callback_data=f"adm:audrec:{page + 1}", style="primary"))
+    if nav:
+        btns.append(nav)
+    btns.append([styled_button("↩️ Audit Dashboard", callback_data="adm:audit", style="danger")])
+    await safe_edit(
+        q.message,
+        f"🕒 <b>RECENT ACTIVITY</b> · Page <b>{page + 1}/{total_pages}</b> ({total} total)\n{DIV}\n"
+        + ("\n".join(blocks) if blocks else "<i>No logs yet.</i>"),
+        reply_markup=InlineKeyboardMarkup(btns),
+    )
+
+async def cb_admin_audit_user(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    if not is_admin(q.from_user.id):
+        return
+    _, _, uid_s, page_s = q.data.split(":")
+    uid, page = int(uid_s), int(page_s)
+    per_page = 8
+    rows, total, today_cnt = await db_audit_user(uid, offset=page * per_page, limit=per_page)
+    total_pages = max(1, (total + per_page - 1) // per_page)
+    uname = rows[0].get("username") if rows else ""
+    blocks = []
+    for r in rows:
+        det = f"\n🔎 <code>{html.escape(r['detail'])}</code>" if r.get("detail") else ""
+        blocks.append(f"<blockquote>📌 <b>{html.escape(r['action'])}</b>{det}\n🕒 <code>{_fmt_ist(r['ts'])}</code></blockquote>")
+    btns = []
+    nav = []
+    if page > 0:
+        nav.append(styled_button("⬅️ Prev", callback_data=f"adm:audusr:{uid}:{page - 1}", style="primary"))
+    if page < total_pages - 1:
+        nav.append(styled_button("Next ➡️", callback_data=f"adm:audusr:{uid}:{page + 1}", style="primary"))
+    if nav:
+        btns.append(nav)
+    btns.append([styled_button("↩️ Audit Dashboard", callback_data="adm:audit", style="danger")])
+    await safe_edit(
+        q.message,
+        f"👤 <b>USER ACTIVITY</b>\n{DIV}\n"
+        f"{_fmt_user_link(uid, uname or '')}\n"
+        f"📊 Today: <b>{today_cnt}</b> · All-time: <b>{total}</b> · Page <b>{page + 1}/{total_pages}</b>\n\n"
+        + ("\n".join(blocks) if blocks else "<i>No activity recorded for this user.</i>"),
+        reply_markup=InlineKeyboardMarkup(btns),
+    )
 
 async def cb_admin_toggle_maint(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     global _MAINTENANCE
@@ -3321,6 +3889,13 @@ def main():
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("admin", cmd_admin))
     app.add_handler(login_conv)
+    app.add_handler(CallbackQueryHandler(cb_stud_home, pattern="^stud:home$"))
+    app.add_handler(CallbackQueryHandler(cb_stud_browse, pattern="^stud:browse$"))
+    app.add_handler(CallbackQueryHandler(cb_stud_br_branch, pattern="^stud:br:"))
+    app.add_handler(CallbackQueryHandler(cb_stud_br_year, pattern="^stud:yr:"))
+    app.add_handler(CallbackQueryHandler(cb_stud_br_gender, pattern="^stud:gn:"))
+    app.add_handler(CallbackQueryHandler(cb_stud_br_page, pattern="^stud:bp:"))
+    app.add_handler(CallbackQueryHandler(cb_stud_br_view, pattern="^stud:bview:"))
     app.add_handler(CallbackQueryHandler(cb_fac_home, pattern="^fac:home$"))
     app.add_handler(CallbackQueryHandler(cb_fac_sal_page, pattern="^fac:sal:[0-9]+$"))
     app.add_handler(CallbackQueryHandler(cb_fac_sal_search, pattern="^fac:sal_search$"))
@@ -3342,6 +3917,11 @@ def main():
     app.add_handler(CallbackQueryHandler(cb_admin_setlimit, pattern="^adm:setlimit$"))
     app.add_handler(CallbackQueryHandler(cb_admin_users, pattern="^adm:users:"))
     app.add_handler(CallbackQueryHandler(cb_admin_user_grant, pattern="^adm:grant:"))
+    app.add_handler(CallbackQueryHandler(cb_admin_user_ban, pattern="^adm:ban:"))
+    app.add_handler(CallbackQueryHandler(cb_admin_toggle_free, pattern="^adm:toggle_free$"))
+    app.add_handler(CallbackQueryHandler(cb_admin_audit, pattern="^adm:audit$"))
+    app.add_handler(CallbackQueryHandler(cb_admin_audit_recent, pattern="^adm:audrec:"))
+    app.add_handler(CallbackQueryHandler(cb_admin_audit_user, pattern="^adm:audusr:"))
     app.add_handler(CallbackQueryHandler(cb_admin_toggle_maint, pattern="^admin_toggle_maint$"))
     app.add_handler(CallbackQueryHandler(cb_support_home, pattern="^sup:home$"))
     app.add_handler(CallbackQueryHandler(cb_ticket_new, pattern="^sup:new$"))
@@ -3376,14 +3956,15 @@ def main():
         handle_search))
 
     async def on_startup(app):
-        global _MAINTENANCE, _DAILY_LIMIT
+        global _MAINTENANCE, _FREE_MODE, _DAILY_LIMIT
         await db_init()
         _MAINTENANCE = (await db_get_setting("maintenance", "0")) == "1"
+        _FREE_MODE = (await db_get_setting("free_mode", "0")) == "1"
         _DAILY_LIMIT = int(await db_get_setting("daily_free_limit", "3") or "3")
         _get_http()
         await load_cache()
         await _load_faculty_cache()
-        print(f"[*] VPP Bot started (maintenance={'ON' if _MAINTENANCE else 'OFF'}, daily_limit={_DAILY_LIMIT})")
+        print(f"[*] VPP Bot started (maintenance={'ON' if _MAINTENANCE else 'OFF'}, free_mode={'ON' if _FREE_MODE else 'OFF'}, daily_limit={_DAILY_LIMIT})")
 
     async def on_shutdown(app):
         global _HTTP_CLIENT
