@@ -53,6 +53,9 @@ APPS_URL         = f"{VPP}/api/admin/applications"
 OCCASIONS_URL    = f"{VPP}/api/admin/admin-dashboard/faculty-occasions"
 FACULTY_URL      = f"{VPP}/api/admin/fetchFaculty"
 FACULTY_LIST_URL = f"{VPP}/api/admin/attendance/facultyList"
+SALARY_SLIPS_URL = f"{VPP}/api/admin/getSalarySlips"
+SALARY_SIGN_URL  = f"{VPP}/api/admin/getSignedSalarySlipUrl"
+SALARY_PER_PAGE  = 8
 FACULTY_CACHE_PATH = Path("faculty_cache.json")
 FACULTY_CACHE_TTL = 7 * 86400  # 1 week
 SIGN_URL         = f"{VPP}/api/security/sign-view-url"
@@ -655,10 +658,7 @@ def _admin_keyboard():
 def _user_keyboard(is_admin_user: bool = False):
     rows = [
         [styled_button("🔍 Search Student", callback_data="search_student", style="primary")],
-        [
-            styled_button("🎓 Faculty Search", callback_data="fac:search", style="primary"),
-            styled_button("🎉 Birthdays", callback_data="fac:bday", style="success"),
-        ],
+        [styled_button("🎓 Faculty Data", callback_data="fac:home", style="primary")],
         [
             styled_button("⭐ Plans", callback_data="usr:plans", style="success"),
             styled_button("🎟 Redeem Code", callback_data="usr:redeem", style="primary"),
@@ -667,7 +667,6 @@ def _user_keyboard(is_admin_user: bool = False):
             styled_button("💬 Help & Support", callback_data="sup:home", style="primary"),
             styled_button("📊 Status", callback_data="user_status", style="success"),
         ],
-        [styled_button("📢 Join Channel", url=CHANNEL_URL, style="success")],
     ]
     if is_admin_user:
         rows.append([styled_button("🛡 Admin Panel", callback_data="admin_home", style="danger")])
@@ -955,6 +954,7 @@ def _clear_awaits(ctx: ContextTypes.DEFAULT_TYPE):
         "awaiting_admin_reply", "awaiting_redeem", "awaiting_broadcast",
         "awaiting_plan_price", "awaiting_daily_limit", "awaiting_fac_bday",
         "awaiting_fac_search",
+        "awaiting_fac_sal_search",
     ):
         ctx.user_data[k] = None if k != "awaiting_search" else False
 
@@ -1452,6 +1452,67 @@ async def handle_search(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             except Exception:
                 pass
             await _edit_panel(ctx, update, _maint_text())
+            return
+
+        # ── User searching faculty salary slip by Name or Emp Code ──
+        if ctx.user_data.get("awaiting_fac_sal_search"):
+            if _is_maint_blocked(u.id):
+                ctx.user_data["awaiting_fac_sal_search"] = False
+                await _edit_panel(ctx, update, _maint_text())
+                return
+            ctx.user_data["awaiting_fac_sal_search"] = False
+            sq = (raw_text or "").strip().lower()
+            try:
+                await update.message.delete()
+            except Exception:
+                pass
+            if len(sq) < 2:
+                await _edit_panel(
+                    ctx, update,
+                    "⚠️ <i>Please enter at least 2 letters of the faculty name or emp code.</i>",
+                    reply_markup=InlineKeyboardMarkup([[styled_button("↩️ Back", callback_data="fac:sal:0", style="danger")]]),
+                )
+                return
+            month_code, slips = await _fetch_latest_salary_slips()
+            if not slips:
+                await _edit_panel(
+                    ctx, update,
+                    "❌ <b>No recent salary slips available right now.</b>",
+                    reply_markup=InlineKeyboardMarkup([[styled_button("↩️ Back", callback_data="fac:home", style="danger")]]),
+                )
+                return
+            hits = [
+                (i, r) for i, r in enumerate(slips)
+                if sq in (r.get("name") or "").lower() or sq in (r.get("emp_code") or "").lower()
+            ]
+            if not hits:
+                await _edit_panel(
+                    ctx, update,
+                    f"❌ <b>No salary slip found</b> for <code>{html.escape(raw_text)}</code> in <b>{html.escape(month_code)}</b>.",
+                    reply_markup=InlineKeyboardMarkup([
+                        [styled_button("🔍 Search Again", callback_data="fac:sal_search", style="primary")],
+                        [styled_button("💰 Browse All", callback_data="fac:sal:0", style="success")],
+                    ]),
+                )
+                return
+            if len(hits) == 1:
+                text, kb = _format_salary_card(hits[0][1], back_cb="fac:sal:0")
+                await _edit_panel(ctx, update, text, reply_markup=kb)
+                return
+            rows = []
+            for idx, r in hits[:15]:
+                nm = _clean(r.get("name") or "Unknown")[:26]
+                net = r.get("final_net_pay") or r.get("net_pay") or 0
+                rows.append([styled_button(f"👤 {nm} • ₹{net}", callback_data=f"fac:salview:{idx}", style="primary")])
+            rows.append([
+                styled_button("🔍 Search Again", callback_data="fac:sal_search", style="success"),
+                styled_button("↩️ Back", callback_data="fac:sal:0", style="danger"),
+            ])
+            await _edit_panel(
+                ctx, update,
+                f"💰 <b>{len(hits)} Matches</b> in <b>{html.escape(month_code)}</b>\n{DIV}\n👇 <i>Select a faculty member:</i>",
+                reply_markup=InlineKeyboardMarkup(rows),
+            )
             return
 
         # ── User searching faculty profile by Name (or ID) ──
@@ -2140,6 +2201,9 @@ def _format_faculty_card(f: dict) -> tuple[str, InlineKeyboardMarkup]:
     rows = []
     for i in range(0, len(doc_btns), 2):
         rows.append(doc_btns[i:i + 2])
+    raw_fid = _clean(f.get("faculty_clg_id"))
+    if raw_fid:
+        rows.append([styled_button("💰 Recent Salary Slip", callback_data=f"fac:salfor:{raw_fid}", style="success")])
     rows.append([
         styled_button("🎓 Search Another", callback_data="fac:search", style="success"),
         styled_button("↩️ Menu", callback_data="user_home", style="danger"),
@@ -2150,6 +2214,56 @@ def _format_faculty_card(f: dict) -> tuple[str, InlineKeyboardMarkup]:
         f"<blockquote>" + ("\n".join(lines) if lines else "No details available.") + "</blockquote>"
     )
     return text, InlineKeyboardMarkup(rows)
+
+async def cb_fac_home(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    if _is_maint_blocked(q.from_user.id):
+        await safe_edit(q.message, _maint_text())
+        return
+    _clear_awaits(ctx)
+    _save_panel(ctx, q.message)
+    kb = InlineKeyboardMarkup([
+        [styled_button("🔍 Search Faculty", callback_data="fac:search", style="primary")],
+        [styled_button("💰 Salary Slips", callback_data="fac:sal:0", style="success")],
+        [styled_button("🎉 Birthdays & Anniversaries", callback_data="fac:bday", style="success")],
+        [styled_button("↩️ Back to Menu", callback_data="user_home", style="danger")],
+    ])
+    today_iso = _today_ist()
+    rows = await _fetch_faculty_occasions()
+    today_hits = [
+        r for r in (rows or [])
+        if str(r.get("date") or "").startswith(today_iso)
+    ]
+    if today_hits:
+        blocks = []
+        for r in today_hits:
+            occ = html.escape(_clean(r.get("occasion")) or "Occasion")
+            is_bday = "birth" in occ.lower()
+            nm = html.escape(_clean(r.get("name")) or "Faculty")
+            if is_bday:
+                blocks.append(f"🎉 <b>Happy Birthday, {nm}!</b> ✨\nWishing you a wonderful year ahead! 🥳")
+            else:
+                yrs = _calc_years(r.get("source_date"), r.get("date"))
+                yr_txt = f" ({yrs} yr{'s' if yrs != 1 else ''})" if yrs else ""
+                blocks.append(f"⭐ <b>Happy Work Anniversary{yr_txt}, {nm}!</b> 🏆\nThank you for your dedication! ✨")
+        bday_section = (
+            f"🎉 <b>TODAY'S CELEBRATIONS</b> ✨\n"
+            f"<blockquote>" + "\n\n".join(blocks) + "</blockquote>"
+        )
+    else:
+        bday_section = (
+            f"🎉 <b>TODAY'S CELEBRATIONS</b>\n"
+            f"<blockquote>No faculty birthdays or anniversaries today. Tap <b>Birthdays</b> to see upcoming ones!</blockquote>"
+        )
+    text = (
+        f"🎓 <b>FACULTY DATA DASHBOARD</b> ⚡\n"
+        f"{DIV}\n"
+        f"{bday_section}\n"
+        f"{DIV}\n"
+        f"👇 <i>Choose an option below:</i>"
+    )
+    await safe_edit(q.message, text, reply_markup=kb)
 
 async def cb_fac_search(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
@@ -2164,7 +2278,7 @@ async def cb_fac_search(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         q.message,
         f"🎓 <b>FACULTY SEARCH</b> ⚡\n{DIV}\n"
         f"<blockquote>Send the faculty <b>Name</b> to view full profile & documents.</blockquote>",
-        reply_markup=InlineKeyboardMarkup([[styled_button("↩️ Cancel", callback_data="user_home", style="danger")]]),
+        reply_markup=InlineKeyboardMarkup([[styled_button("↩️ Cancel", callback_data="fac:home", style="danger")]]),
     )
 
 async def cb_fac_pick(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -2216,7 +2330,7 @@ async def cb_fac_bday(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     _save_panel(ctx, q.message)
     kb = InlineKeyboardMarkup([
         [styled_button("🔍 Search Faculty", callback_data="fac:bday_search", style="primary")],
-        [styled_button("↩️ Back to Menu", callback_data="user_home", style="danger")],
+        [styled_button("↩️ Back", callback_data="fac:home", style="danger")],
     ])
     rows = await _fetch_faculty_occasions()
     if not rows:
@@ -2263,6 +2377,254 @@ async def cb_fac_bday_search(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         f"<blockquote>Send the faculty <b>name</b> to check upcoming birthdays & work anniversaries.</blockquote>",
         reply_markup=InlineKeyboardMarkup([[styled_button("↩️ Cancel", callback_data="fac:bday", style="danger")]]),
     )
+
+# ─── FACULTY SALARY SLIPS ──────────────────────────────────────────────────
+
+_SALARY_CACHE: dict = {"month": "", "data": [], "ts": 0.0}
+_SALARY_CACHE_TTL = 60.0  # short TTL so pagination is instant while always staying fresh
+
+def _recent_salary_months(count: int = 4) -> list[str]:
+    """Return candidate month codes like ['Dec2026', 'Nov2026', 'Oct2026', 'Sep2026']."""
+    now = datetime.now(IST)
+    y, m = now.year, now.month
+    months = []
+    for _ in range(count):
+        months.append(datetime(y, m, 1).strftime("%b%Y"))
+        m -= 1
+        if m == 0:
+            m = 12
+            y -= 1
+    return months
+
+async def _fetch_latest_salary_slips(force: bool = False) -> tuple[str, list[dict]]:
+    now = time.time()
+    if not force and _SALARY_CACHE["data"] and (now - _SALARY_CACHE["ts"]) < _SALARY_CACHE_TTL:
+        return _SALARY_CACHE["month"], _SALARY_CACHE["data"]
+    cookie = await db_get_cookie()
+    if not cookie or not cookie.get("token"):
+        return _SALARY_CACHE["month"], _SALARY_CACHE["data"]
+    headers = {
+        "Authorization": f"Bearer {cookie['token']}",
+        "Content-Type": "application/json",
+    }
+    client = _get_http()
+    for month_code in _recent_salary_months(4):
+        try:
+            r = await client.post(SALARY_SLIPS_URL, headers=headers, json={"month": month_code})
+            if r.status_code != 200:
+                continue
+            rows = (r.json() or {}).get("data") or []
+            if rows:
+                _SALARY_CACHE["month"] = month_code
+                _SALARY_CACHE["data"] = rows
+                _SALARY_CACHE["ts"] = now
+                return month_code, rows
+        except Exception:
+            continue
+    return _SALARY_CACHE["month"], _SALARY_CACHE["data"]
+
+def _format_salary_card(r: dict, back_cb: str = "fac:sal:0") -> tuple[str, InlineKeyboardMarkup]:
+    name = html.escape(_clean(r.get("name")) or "Faculty")
+    emp_code = _clean(r.get("emp_code")) or ""
+    month_label = html.escape(_clean(r.get("pay_slip_month")) or _clean(r.get("salaryDate")) or "Recent")
+    month_code = _clean(r.get("salaryDate")) or _SALARY_CACHE.get("month") or ""
+    dept = html.escape(_clean(r.get("department")) or "—")
+    desig = html.escape(_clean(r.get("designation")) or "—")
+    div = html.escape(_clean(r.get("division")) or "—")
+
+    days_paid = r.get("days_paid") if r.get("days_paid") is not None else "—"
+    days_present = r.get("days_present") if r.get("days_present") is not None else "—"
+    w_off = r.get("w_off") if r.get("w_off") is not None else "—"
+    pd_off = r.get("pd_off") if r.get("pd_off") is not None else "—"
+    lwp = r.get("lwp") if r.get("lwp") is not None else "—"
+    absent = r.get("absent") if r.get("absent") is not None else "—"
+
+    earn_lines = []
+    for lbl, key in [
+        ("Basic", "earned_basic"), ("DA", "da"), ("HRA", "hra"),
+        ("TA", "ta"), ("AGP", "agp"), ("Special Pay", "spl_pay"),
+        ("Other Allow", "other_allow"),
+    ]:
+        val = r.get(key) or 0
+        if val:
+            earn_lines.append(f"• {lbl}: <code>₹{val}</code>")
+    earn_lines.append(f"<b>Total Earning:</b> <code>₹{r.get('total_earning') or 0}</code>")
+
+    ded_lines = []
+    for lbl, key in [
+        ("PF", "pf"), ("Prof Tax", "ptax"), ("Income Tax", "income_tax"),
+        ("Loan", "loan_installment"), ("LWP Ded", "lwp_deduction"),
+        ("Other Ded", "other_deduction"),
+    ]:
+        val = r.get(key) or 0
+        if val:
+            ded_lines.append(f"• {lbl}: <code>₹{val}</code>")
+    ded_lines.append(f"<b>Total Deduction:</b> <code>₹{r.get('total_deduction') or 0}</code>")
+
+    net = r.get("final_net_pay") if r.get("final_net_pay") not in (None, "") else (r.get("net_pay") or 0)
+    gen_dt = _fmt_date(r.get("date_of_generation"))
+
+    text = (
+        f"💰 <b>SALARY SLIP • {month_label}</b>\n"
+        f"{DIV}\n"
+        f"👤 <b>{name}</b>\n"
+        f"🆔 Emp Code: <code>{html.escape(emp_code or '—')}</code>\n"
+        f"🏫 {dept}\n"
+        f"🎓 {desig} · {div}\n"
+        f"<blockquote>"
+        f"📅 <b>Attendance:</b> Paid <code>{days_paid}</code> | Present <code>{days_present}</code> | W-Off <code>{w_off}</code> | Holiday <code>{pd_off}</code> | LWP <code>{lwp}</code> | Absent <code>{absent}</code>"
+        f"</blockquote>\n"
+        f"<blockquote><b>➕ Earnings</b>\n" + "\n".join(earn_lines) + "</blockquote>\n"
+        f"<blockquote><b>➖ Deductions</b>\n" + "\n".join(ded_lines) + "</blockquote>\n"
+        f"<blockquote>💵 <b>Net Pay:</b> <code>₹{net}</code>\n"
+        f"🕒 Generated: <code>{gen_dt}</code></blockquote>"
+    )
+    btns = []
+    if emp_code and month_code:
+        btns.append([styled_button("📥 Download PDF Slip", callback_data=f"fac:salpdf:{emp_code}:{month_code}", style="success")])
+    btns.append([
+        styled_button("🔍 Search", callback_data="fac:sal_search", style="primary"),
+        styled_button("↩️ Back", callback_data=back_cb, style="danger"),
+    ])
+    return text, InlineKeyboardMarkup(btns)
+
+async def cb_fac_sal_page(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    if _is_maint_blocked(q.from_user.id):
+        await safe_edit(q.message, _maint_text())
+        return
+    _clear_awaits(ctx)
+    _save_panel(ctx, q.message)
+    try:
+        page = int(q.data.split(":")[2])
+    except Exception:
+        page = 0
+    # Refresh on page 0 so user always gets the latest generated month
+    month_code, slips = await _fetch_latest_salary_slips(force=(page == 0))
+    if not slips:
+        await safe_edit(
+            q.message,
+            f"💰 <b>FACULTY SALARY SLIPS</b>\n{DIV}\n<i>No salary slips available right now.</i>",
+            reply_markup=InlineKeyboardMarkup([[styled_button("↩️ Back", callback_data="fac:home", style="danger")]]),
+        )
+        return
+    total = len(slips)
+    total_pages = max(1, (total + SALARY_PER_PAGE - 1) // SALARY_PER_PAGE)
+    page = max(0, min(page, total_pages - 1))
+    start = page * SALARY_PER_PAGE
+    chunk = slips[start:start + SALARY_PER_PAGE]
+    rows = []
+    for offset, r in enumerate(chunk):
+        idx = start + offset
+        nm = _clean(r.get("name") or "Unknown")[:26]
+        net = r.get("final_net_pay") or r.get("net_pay") or 0
+        rows.append([styled_button(f"👤 {nm} • ₹{net}", callback_data=f"fac:salview:{idx}", style="primary")])
+    nav = []
+    if page > 0:
+        nav.append(styled_button("⬅️ Prev", callback_data=f"fac:sal:{page - 1}", style="primary"))
+    if page < total_pages - 1:
+        nav.append(styled_button("Next ➡️", callback_data=f"fac:sal:{page + 1}", style="primary"))
+    if nav:
+        rows.append(nav)
+    rows.append([
+        styled_button("🔍 Search", callback_data="fac:sal_search", style="success"),
+        styled_button("↩️ Back", callback_data="fac:home", style="danger"),
+    ])
+    month_label = html.escape(_clean(slips[0].get("pay_slip_month")) or month_code)
+    text = (
+        f"💰 <b>SALARY SLIPS • {month_label}</b>\n"
+        f"{DIV}\n"
+        f"👥 Total: <b>{total}</b> · Page <b>{page + 1}/{total_pages}</b>\n"
+        f"👇 <i>Tap any faculty to view full slip & download PDF:</i>"
+    )
+    await safe_edit(q.message, text, reply_markup=InlineKeyboardMarkup(rows))
+
+async def cb_fac_sal_search(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    if _is_maint_blocked(q.from_user.id):
+        await safe_edit(q.message, _maint_text())
+        return
+    _clear_awaits(ctx)
+    ctx.user_data["awaiting_fac_sal_search"] = True
+    _save_panel(ctx, q.message)
+    await safe_edit(
+        q.message,
+        f"🔍 <b>SEARCH SALARY SLIP</b>\n{DIV}\n"
+        f"<blockquote>Send the faculty <b>Name</b> or <b>Emp Code</b> to view their latest salary slip.</blockquote>",
+        reply_markup=InlineKeyboardMarkup([[styled_button("↩️ Cancel", callback_data="fac:sal:0", style="danger")]]),
+    )
+
+async def cb_fac_sal_view(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    try:
+        idx = int(q.data.split(":")[2])
+    except Exception:
+        await safe_edit(q.message, "⚠️ <b>Selection expired.</b>")
+        return
+    _, slips = await _fetch_latest_salary_slips()
+    if not slips or idx < 0 or idx >= len(slips):
+        await safe_edit(q.message, "⚠️ <b>Salary slip not found — please refresh.</b>")
+        return
+    page = idx // SALARY_PER_PAGE
+    text, kb = _format_salary_card(slips[idx], back_cb=f"fac:sal:{page}")
+    _save_panel(ctx, q.message)
+    await safe_edit(q.message, text, reply_markup=kb)
+
+async def cb_fac_sal_for(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    emp_code = q.data.split(":", 2)[2].strip().lower()
+    month_code, slips = await _fetch_latest_salary_slips(force=True)
+    match = next((r for r in slips if (_clean(r.get("emp_code")) or "").lower() == emp_code), None)
+    if not match:
+        await q.answer(f"No salary slip found for {emp_code.upper()} in {month_code or 'latest month'}.", show_alert=True)
+        return
+    text, kb = _format_salary_card(match, back_cb="fac:back")
+    _save_panel(ctx, q.message)
+    await safe_edit(q.message, text, reply_markup=kb)
+
+async def cb_fac_sal_pdf(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    import io
+    q = update.callback_query
+    await q.answer("⏳ Generating PDF slip...")
+    parts = q.data.split(":")
+    if len(parts) < 4:
+        return
+    emp_code, month_code = parts[2], parts[3]
+    cookie = await db_get_cookie()
+    if not cookie or not cookie.get("token"):
+        await q.answer("Admin session expired — cannot download PDF.", show_alert=True)
+        return
+    headers = {
+        "Authorization": f"Bearer {cookie['token']}",
+        "Content-Type": "application/json",
+    }
+    try:
+        client = _get_http()
+        sr = await client.post(SALARY_SIGN_URL, headers=headers, json={"faculty_id": emp_code, "month": month_code})
+        if sr.status_code != 200:
+            await q.answer(f"Failed to get PDF link (HTTP {sr.status_code})", show_alert=True)
+            return
+        pdf_url = (sr.json() or {}).get("url")
+        if not pdf_url:
+            await q.answer("PDF link not available.", show_alert=True)
+            return
+        pr = await client.get(pdf_url, headers={"Authorization": f"Bearer {cookie['token']}"})
+        if pr.status_code != 200 or not pr.content:
+            await q.answer(f"Failed to download PDF (HTTP {pr.status_code})", show_alert=True)
+            return
+        bio = io.BytesIO(pr.content)
+        bio.name = f"SalarySlip_{emp_code}_{month_code}.pdf"
+        await q.message.reply_document(
+            document=bio,
+            caption=apply_premium_emojis(f"💰 <b>Salary Slip</b> • <code>{html.escape(emp_code)}</code> ({html.escape(month_code)})"),
+            parse_mode=ParseMode.HTML,
+        )
+    except Exception:
+        await q.answer("Error downloading salary slip PDF.", show_alert=True)
 
 # ─── MAINTENANCE, SUBSCRIPTIONS, BROADCAST & SUPPORT TICKET SYSTEM ─────────
 
@@ -2959,6 +3321,12 @@ def main():
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("admin", cmd_admin))
     app.add_handler(login_conv)
+    app.add_handler(CallbackQueryHandler(cb_fac_home, pattern="^fac:home$"))
+    app.add_handler(CallbackQueryHandler(cb_fac_sal_page, pattern="^fac:sal:[0-9]+$"))
+    app.add_handler(CallbackQueryHandler(cb_fac_sal_search, pattern="^fac:sal_search$"))
+    app.add_handler(CallbackQueryHandler(cb_fac_sal_view, pattern="^fac:salview:[0-9]+$"))
+    app.add_handler(CallbackQueryHandler(cb_fac_sal_for, pattern="^fac:salfor:"))
+    app.add_handler(CallbackQueryHandler(cb_fac_sal_pdf, pattern="^fac:salpdf:"))
     app.add_handler(CallbackQueryHandler(cb_fac_search, pattern="^fac:search$"))
     app.add_handler(CallbackQueryHandler(cb_fac_back, pattern="^fac:back$"))
     app.add_handler(CallbackQueryHandler(cb_fac_pick, pattern="^facpick:"))
