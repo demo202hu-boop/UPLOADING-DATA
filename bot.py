@@ -1125,39 +1125,61 @@ def _doc_label(key: str) -> str:
         "signature": "Signature",
         "parentSignature": "Parent Sign",
         "aadhar_card": "Aadhaar Card",
+        "apaar_id": "APAAR ID",
         "ssc_marksheet": "SSC Marksheet",
         "hsc_marksheet": "HSC Marksheet",
+        "dep_marksheet": "Diploma Marksheet",
         "cap_allotment_letter": "CAP Allotment",
+        "fc_center_varification": "FC Verification",
         "lc": "Leaving Cert",
         "mht_cet_score_card": "MHT-CET Card",
+        "jee_score_card": "JEE Score Card",
+        "caste_certificate": "Caste Certificate",
         "caste_validation": "Caste Validity",
         "domicile": "Domicile",
         "ration_card": "Ration Card",
+        "scholarship_form": "Scholarship Form",
         "back_passbook": "Bank Passbook",
+        "income_certificate": "Income Certificate",
         "fee_reciept": "Fee Receipt",
         "college_admission_letter": "Admission Letter",
         "nonCreamy": "Non-Creamy",
+        "ews_pro": "EWS Certificate",
+        "antiragging_form": "Anti-Ragging Form",
+        "gap_cert": "Gap Certificate",
+        "bank_loan_approval": "Bank Loan Approval",
+        "cancelled_app_document": "Cancelled App Doc",
+        "sem1_marksheet": "Sem 1 Marksheet",
+        "sem2_marksheet": "Sem 2 Marksheet",
+        "sem3_marksheet": "Sem 3 Marksheet",
+        "sem4_marksheet": "Sem 4 Marksheet",
+        "sem5_marksheet": "Sem 5 Marksheet",
+        "sem6_marksheet": "Sem 6 Marksheet",
+        "sem7_marksheet": "Sem 7 Marksheet",
+        "sem8_marksheet": "Sem 8 Marksheet",
     }
     return mapping.get(key, key.replace("_url", "").replace("_link", "").replace("_", " ").title())
 
-_DOC_KEYS = {
-    "photo", "signature", "parentSignature", "cap_allotment_letter",
-    "fc_center_varification", "ssc_marksheet", "hsc_marksheet", "lc",
-    "mht_cet_score_card", "caste_certificate", "caste_validation",
-    "domicile", "aadhar_card", "apaar_id", "ration_card",
-    "scholarship_form", "back_passbook", "income_certificate",
-    "fee_reciept", "college_admission_letter", "jee_score_card",
-    "nonCreamy", "ews_pro", "antiragging_form", "gap_cert",
-    "dep_marksheet", "sem1_marksheet", "sem2_marksheet",
-    "sem3_marksheet", "sem4_marksheet", "sem5_marksheet",
-    "sem6_marksheet", "sem7_marksheet", "sem8_marksheet",
-    "bank_loan_approval", "cancelled_app_document",
-}
+_DOC_KEYS_ORDER = [
+    "photo", "signature", "parentSignature", "aadhar_card", "apaar_id",
+    "ssc_marksheet", "hsc_marksheet", "dep_marksheet",
+    "cap_allotment_letter", "fc_center_varification", "college_admission_letter", "lc",
+    "mht_cet_score_card", "jee_score_card",
+    "caste_certificate", "caste_validation", "nonCreamy", "ews_pro",
+    "domicile", "income_certificate", "ration_card", "scholarship_form",
+    "back_passbook", "fee_reciept", "bank_loan_approval",
+    "antiragging_form", "gap_cert", "cancelled_app_document",
+    "sem1_marksheet", "sem2_marksheet", "sem3_marksheet", "sem4_marksheet",
+    "sem5_marksheet", "sem6_marksheet", "sem7_marksheet", "sem8_marksheet",
+]
+_DOC_KEYS = set(_DOC_KEYS_ORDER)
 _VPP_UPLOADS_BASE = f"{VPP}/api/security/view/uploads/"
 
 def _extract_docs(s: dict) -> list[tuple[str, str]]:
     docs = []
-    for k, v in s.items():
+    seen_keys = set()
+    for k in _DOC_KEYS_ORDER:
+        v = s.get(k)
         if not isinstance(v, str):
             continue
         cv = v.strip()
@@ -1165,8 +1187,18 @@ def _extract_docs(s: dict) -> list[tuple[str, str]]:
             continue
         if cv.startswith(("http://", "https://")):
             docs.append((_doc_label(k), cv))
-        elif k in _DOC_KEYS and re.search(r"\.(jpe?g|png|webp|pdf)$", cv, re.I):
+            seen_keys.add(k)
+        elif re.search(r"\.(jpe?g|png|webp|pdf)$", cv, re.I):
             docs.append((_doc_label(k), f"{_VPP_UPLOADS_BASE}{cv}"))
+            seen_keys.add(k)
+    for k, v in s.items():
+        if k in seen_keys or not isinstance(v, str):
+            continue
+        cv = v.strip()
+        if not cv or cv.upper() in ("NA", "NULL", "NONE"):
+            continue
+        if cv.startswith(("http://", "https://")):
+            docs.append((_doc_label(k), cv))
     return docs
 
 def _doc_emoji(label: str) -> str:
@@ -1359,11 +1391,8 @@ def format_student_tab(s: dict, tab: str = "overview", back_cb: str = "user_home
         lines = []
         _add(lines, "🏦", "Bank", s.get("bank_name"))
         _add(lines, "🔑", "Account No", s.get("bank_account_number"), code=True)
-        _add(lines, "💰", "Total Paid", s.get("total_fee_paid"), code=True)
-        _add(lines, "💸", "Balance Fee", s.get("balance_fee"), code=True)
-        _add(lines, "💸", "Part Payment", s.get("part_payment"), code=True)
-        _add(lines, "✅", "Payment Status", s.get("payment_status"))
-        body = f"💰 <b>FINANCE & BANK</b>\n<blockquote>" + ("\n".join(lines) if lines else "No finance details available.") + "</blockquote>"
+        _add(lines, "⭐", "Scholarship", s.get("received_scholership"))
+        body = f"🏦 <b>BANK DETAILS</b>\n<blockquote>" + ("\n".join(lines) if lines else "No bank details available.") + "</blockquote>"
         return header + body, _student_tabs_kb(tab, len(docs), back_cb)
 
     if tab == "docs":
@@ -1377,6 +1406,7 @@ def format_student_tab(s: dict, tab: str = "overview", back_cb: str = "user_home
     lines = []
     _add(lines, "🏫", "Branch", s.get("bname"))
     _add(lines, "📖", "Program", s.get("programm_name"))
+    _add(lines, "🆔", "GR Number", s.get("gr_number"), code=True)
     _add(lines, "📅", "Academic Year", s.get("academic_year"), code=True)
     if _clean(s.get("date_of_admission")):
         _add(lines, "📅", "Admitted Date", _fmt_date(s.get("date_of_admission")), code=True)
@@ -1387,8 +1417,6 @@ def format_student_tab(s: dict, tab: str = "overview", back_cb: str = "user_home
     if _clean(s.get("cancelled_app")) == "1":
         _add(lines, "🛑", "Cancelled", "Yes")
         _add(lines, "📅", "Cancelled Date", _fmt_date(s.get("cancelled_app_date")), code=True)
-    _add(lines, "💰", "Fee Paid", s.get("total_fee_paid"), code=True)
-    _add(lines, "✅", "Payment Status", s.get("payment_status"))
     _add(lines, "⭐", "Scholarship", s.get("received_scholership"))
     _add(lines, "🛡️", "Handicap", s.get("physically_handicap"))
     _add(lines, "🛡️", "Defence", s.get("defence_status"))
@@ -2694,6 +2722,7 @@ async def cb_student_tab(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await safe_edit(q.message, "⚠️ <b>Session expired — please search again.</b>")
         return
     tab = q.data.split(":", 1)[1]
+    ctx.user_data["last_docs"] = _extract_docs(s)
     back_cb = ctx.user_data.get("current_back", "user_home")
     text, kb = format_student_tab(s, tab, back_cb)
     # If coming back from a photo/document message, replace it with the text card
