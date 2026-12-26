@@ -233,6 +233,8 @@ ASK_EMAIL, ASK_PASS = range(2)
 
 async def db_init():
     async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("PRAGMA journal_mode=WAL;")
+        await db.execute("PRAGMA busy_timeout=15000;")
         await db.execute("""
             CREATE TABLE IF NOT EXISTS cookies (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -264,6 +266,7 @@ async def db_init():
             ("plan_expires_at", "INTEGER DEFAULT 0"),
             ("banned", "INTEGER DEFAULT 0"),
             ("conf_blocked", "INTEGER DEFAULT 0"),
+            ("bonus_credits", "INTEGER DEFAULT 0"),
         ]:
             try:
                 await db.execute(f"ALTER TABLE users ADD COLUMN {col} {cdef}")
@@ -608,6 +611,22 @@ async def db_set_confession_status(cid: int, status: str):
         await db.execute("UPDATE confessions SET status=?, reviewed_at=? WHERE id=?", (status, now, cid))
         await db.commit()
 
+async def db_delete_confession(cid: int):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("DELETE FROM confessions WHERE id=?", (cid,))
+        await db.commit()
+
+async def db_gift_credits(tg_id: int, amount: int) -> int:
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "UPDATE users SET bonus_credits = COALESCE(bonus_credits, 0) + ? WHERE tg_id=?",
+            (amount, tg_id),
+        )
+        await db.commit()
+        cur = await db.execute("SELECT bonus_credits FROM users WHERE tg_id=?", (tg_id,))
+        row = await cur.fetchone()
+        return int(row[0] or 0) if row else 0
+
 async def db_find_users(query: str, limit: int = 10) -> list[dict]:
     ql = (query or "").strip().lstrip("@").lower()
     async with aiosqlite.connect(DB_PATH) as db:
@@ -710,16 +729,23 @@ async def db_consume_credit(tg_id: int) -> tuple[bool, int]:
     if (u.get("plan_expires_at") or 0) > now:
         return True, 999
     used = int(u.get("daily_used") or 0)
-    if used >= _DAILY_LIMIT:
-        return False, 0
-    used += 1
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute(
-            "UPDATE users SET daily_used=?, last_reset_date=? WHERE tg_id=?",
-            (used, _today_ist(), tg_id),
-        )
-        await db.commit()
-    return True, max(0, _DAILY_LIMIT - used)
+    bonus = int(u.get("bonus_credits") or 0)
+    if used < _DAILY_LIMIT:
+        used += 1
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute(
+                "UPDATE users SET daily_used=?, last_reset_date=? WHERE tg_id=?",
+                (used, _today_ist(), tg_id),
+            )
+            await db.commit()
+        return True, max(0, _DAILY_LIMIT - used) + bonus
+    if bonus > 0:
+        bonus -= 1
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute("UPDATE users SET bonus_credits=? WHERE tg_id=?", (bonus, tg_id))
+            await db.commit()
+        return True, bonus
+    return False, 0
 
 async def db_list_plans() -> list[dict]:
     async with aiosqlite.connect(DB_PATH) as db:
@@ -911,20 +937,14 @@ def _admin_keyboard():
             styled_button("📊 Status", callback_data="admin_status", style="success"),
         ],
         [
-            styled_button("💬 Tickets", callback_data="atk:open:0", style="primary"),
-            styled_button("📢 Broadcast", callback_data="adm:broadcast", style="success"),
-        ],
-        [
+            styled_button("👥 User Management", callback_data="adm:umgmt", style="primary"),
             styled_button("⭐ Plans & Codes", callback_data="adm:plans", style="primary"),
-            styled_button("👥 Manage Users", callback_data="adm:users:0", style="primary"),
         ],
         [
-            styled_button("📜 Audit Logs & Top Users", callback_data="adm:audit", style="success"),
+            styled_button("💬 Tickets", callback_data="atk:open:0", style="primary"),
+            styled_button("💌 Confessions", callback_data="adm:conf:pending:0", style="success"),
         ],
-        [
-            styled_button("💌 Confessions", callback_data="adm:conf:pending:0", style="primary"),
-            styled_button("✉️ Message User", callback_data="adm:dm", style="success"),
-        ],
+        [styled_button("📜 Audit Logs & Top Users", callback_data="adm:audit", style="success")],
         [
             styled_button(f"⚙️ Limit: {_DAILY_LIMIT}/day", callback_data="adm:setlimit", style="primary"),
             styled_button(free_label, callback_data="adm:toggle_free", style=free_style),
@@ -1238,7 +1258,7 @@ def _clear_awaits(ctx: ContextTypes.DEFAULT_TYPE):
         "awaiting_plan_price", "awaiting_daily_limit", "awaiting_fac_bday",
         "awaiting_fac_search", "awaiting_fac_sal_search",
         "awaiting_conf_sender", "awaiting_conf_target", "awaiting_conf_msg",
-        "awaiting_dm_target", "awaiting_dm_text",
+        "awaiting_dm_target", "awaiting_dm_text", "awaiting_gift_credits",
     ):
         ctx.user_data[k] = None if k != "awaiting_search" else False
 
@@ -1583,7 +1603,9 @@ async def cb_user_status(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     else:
         used = int(u.get("daily_used") or 0)
         rem = max(0, _DAILY_LIMIT - used)
-        cred_line = f"💳 <b>Credits Today:</b> <code>{rem}/{_DAILY_LIMIT}</code> remaining"
+        bonus = int(u.get("bonus_credits") or 0)
+        b_txt = f" (+<b>{bonus}</b> gifted)" if bonus > 0 else ""
+        cred_line = f"💳 <b>Credits Today:</b> <code>{rem}/{_DAILY_LIMIT}</code>{b_txt} remaining"
     cookie = await db_get_cookie()
     if not cookie or cookie["expires_at"] <= now:
         await safe_edit(
@@ -2103,9 +2125,46 @@ async def handle_search(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 f"🤫 Once approved, it will appear <b>anonymously</b> on the Confessions wall — "
                 f"<b>your name will NEVER be shown!</b> 💕</blockquote>",
                 reply_markup=InlineKeyboardMarkup([
-                    [styled_button("💖 Read Confessions", callback_data="conf:read:0", style="success")],
+                    [styled_button("💖 Confession Wall", callback_data="conf:read:0", style="success")],
                     [styled_button("↩️ Confessions Home", callback_data="conf:home", style="primary")],
                 ]),
+            )
+            return
+
+        # ── Admin Gift Credits amount ──
+        if ctx.user_data.get("awaiting_gift_credits") and is_admin(u.id):
+            try:
+                await update.message.delete()
+            except Exception:
+                pass
+            target = ctx.user_data.pop("awaiting_gift_credits", None)
+            if not target or not raw_text.isdigit() or int(raw_text) <= 0:
+                await _edit_panel(
+                    ctx, update,
+                    "⚠️ <i>Please enter a valid positive number of credits.</i>",
+                    reply_markup=InlineKeyboardMarkup([[styled_button("↩️ Back to Users", callback_data="adm:users:0", style="danger")]]),
+                )
+                return
+            tid, page = target
+            amt = int(raw_text)
+            new_bonus = await db_gift_credits(tid, amt)
+            try:
+                await ctx.bot.send_message(
+                    chat_id=tid,
+                    text=apply_premium_emojis(
+                        f"🎉 <b>GIFT RECEIVED!</b> ✨\n{DIV}\n"
+                        f"<blockquote>💖 Admin gifted you <b>+{amt} bonus credits</b>!\n"
+                        f"💳 Your gifted balance: <b>{new_bonus} credits</b>\n"
+                        f"<i>Enjoy surfing VPP Bot!</i> 🚀</blockquote>"
+                    ),
+                    parse_mode=ParseMode.HTML,
+                )
+            except Exception:
+                pass
+            await _edit_panel(
+                ctx, update,
+                f"✅ <b>Gifted +{amt} credits</b> to <code>{tid}</code>!\n💳 New bonus balance: <b>{new_bonus}</b>",
+                reply_markup=InlineKeyboardMarkup([[styled_button("↩️ Back to Users", callback_data=f"adm:users:{page}", style="primary")]]),
             )
             return
 
@@ -2949,8 +3008,7 @@ def _format_faculty_card(f: dict) -> tuple[str, InlineKeyboardMarkup]:
         styled_button("↩️ Menu", callback_data="user_home", style="danger"),
     ])
     text = (
-        f"👤 <b>{name}</b>\n"
-        f"🎓 <code>{fid}</code>\n{DIV}\n"
+        f"👤 <b>{name}</b>\n{DIV}\n"
         f"<blockquote>" + ("\n".join(lines) if lines else "No details available.") + "</blockquote>"
     )
     return text, InlineKeyboardMarkup(rows)
@@ -3103,9 +3161,8 @@ async def _render_fac_browse_page(q, ctx: ContextTypes.DEFAULT_TYPE, page: int):
     btns = []
     for offset, f in enumerate(chunk):
         idx = start + offset
-        nm = _clean(f.get("name") or "Unknown")[:26]
-        fid = _clean(f.get("faculty_clg_id") or "")
-        lbl = f"🎓 {nm}" + (f" • {fid}" if fid else "")
+        nm = _clean(f.get("name") or "Unknown")[:30]
+        lbl = f"🎓 {nm}"
         btns.append([styled_button(lbl, callback_data=f"fac:bview:{idx}", style=("primary" if offset % 2 == 0 else "success"))])
     nav = []
     if page > 0:
@@ -3380,7 +3437,6 @@ def _format_salary_card(r: dict, back_cb: str = "fac:sal:0") -> tuple[str, Inlin
         f"💰 <b>SALARY SLIP • {month_label}</b>\n"
         f"{DIV}\n"
         f"👤 <b>{name}</b>\n"
-        f"🆔 Emp Code: <code>{html.escape(emp_code or '—')}</code>\n"
         f"🏫 {dept}\n"
         f"🎓 {desig} · {div}\n"
         f"<blockquote>"
@@ -3728,11 +3784,14 @@ async def _render_admin_users(q, page: int):
     for r in rows:
         exp = int(r.get("plan_expires_at") or 0)
         is_banned = bool(r.get("banned"))
+        bonus = int(r.get("bonus_credits") or 0)
+        b_txt = f" · +{bonus} gift" if bonus > 0 else ""
         ban_badge = " · 🚫 <b>BANNED</b>" if is_banned else ""
-        status = f"⭐ {html.escape(r.get('plan_name') or 'Plan')} ({cookie_status(exp)})" if exp > now else f"⚡ Free ({r.get('daily_used') or 0}/{_DAILY_LIMIT})"
+        status = f"⭐ {html.escape(r.get('plan_name') or 'Plan')} ({cookie_status(exp)})" if exp > now else f"⚡ Free ({r.get('daily_used') or 0}/{_DAILY_LIMIT}{b_txt})"
         blocks.append(f"<blockquote>👤 {_fmt_user_link(r['tg_id'], r.get('username') or '')}{ban_badge}\n{status}</blockquote>")
         btns.append([
-            styled_button(f"➕7D {r['tg_id']}", callback_data=f"adm:grant:{r['tg_id']}:7:{page}", style="success"),
+            styled_button(f"➕7D", callback_data=f"adm:grant:{r['tg_id']}:7:{page}", style="success"),
+            styled_button("🎉 Gift", callback_data=f"adm:gift:{r['tg_id']}:{page}", style="primary"),
             styled_button("🛑 Revoke", callback_data=f"adm:grant:{r['tg_id']}:0:{page}", style="danger"),
             styled_button("✅ Unban" if is_banned else "🚫 Ban", callback_data=f"adm:ban:{r['tg_id']}:{0 if is_banned else 1}:{page}", style=("success" if is_banned else "danger")),
         ])
@@ -3768,6 +3827,23 @@ async def cb_admin_user_grant(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await db_grant_plan(uid, f"{days}D Access" if days else "", days)
     await q.answer("Plan revoked!" if days == 0 else f"Granted {days}D access!")
     await _render_admin_users(q, page)
+
+async def cb_admin_user_gift(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    if not is_admin(q.from_user.id):
+        return
+    _, _, uid_s, page_s = q.data.split(":")
+    uid, page = int(uid_s), int(page_s)
+    _clear_awaits(ctx)
+    ctx.user_data["awaiting_gift_credits"] = (uid, page)
+    _save_panel(ctx, q.message)
+    await safe_edit(
+        q.message,
+        f"🎉 <b>GIFT CREDITS</b>\n{DIV}\n"
+        f"<blockquote>To user ID: <code>{uid}</code>\nSend the number of bonus credits to gift (e.g. <code>5</code>, <code>10</code>, <code>50</code>):</blockquote>",
+        reply_markup=InlineKeyboardMarkup([[styled_button("↩️ Cancel", callback_data=f"adm:users:{page}", style="danger")]]),
+    )
 
 async def cb_admin_user_ban(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
@@ -3914,7 +3990,7 @@ async def cb_conf_home(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     kb = InlineKeyboardMarkup([
         [
             styled_button("💌 Write Confession", callback_data="conf:write", style="danger"),
-            styled_button("💖 Read Confessions", callback_data="conf:read:0", style="success"),
+            styled_button("💖 Confession Wall", callback_data="conf:read:0", style="success"),
         ],
         [styled_button("↩️ Back to Menu", callback_data="user_home", style="primary")],
     ])
@@ -3996,11 +4072,12 @@ async def cb_conf_read(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await safe_edit(q.message, text, reply_markup=InlineKeyboardMarkup(btns))
 
 async def _render_admin_conf(q, status: str, page: int):
+    if status not in ("pending", "approved"):
+        status = "pending"
     rows, total = await db_list_confessions(status, offset=max(0, page), limit=1)
     tabs = [
         styled_button(f"{'✅ ' if status=='pending' else ''}⏳ Pending", callback_data="adm:conf:pending:0", style="primary"),
         styled_button(f"{'✅ ' if status=='approved' else ''}Approved", callback_data="adm:conf:approved:0", style="success"),
-        styled_button(f"{'✅ ' if status=='rejected' else ''}Rejected", callback_data="adm:conf:rejected:0", style="danger"),
     ]
     btns = [tabs]
     if not rows:
@@ -4015,13 +4092,15 @@ async def _render_admin_conf(q, status: str, page: int):
     page = max(0, min(page, total - 1))
     blocked = await db_is_conf_blocked(c["sender_id"])
     ulnk = _fmt_user_link(c["sender_id"], c.get("sender_username") or "")
-    act_row = []
-    if status != "approved":
-        act_row.append(styled_button("✅ Approve", callback_data=f"adm:confact:approved:{c['id']}:{status}:{page}", style="success"))
-    if status != "rejected":
-        act_row.append(styled_button("🚫 Reject", callback_data=f"adm:confact:rejected:{c['id']}:{status}:{page}", style="danger"))
-    if act_row:
-        btns.append(act_row)
+    if status == "pending":
+        btns.append([
+            styled_button("✅ Approve", callback_data=f"adm:confact:approved:{c['id']}:{status}:{page}", style="success"),
+            styled_button("🚫 Reject & Delete", callback_data=f"adm:confact:rejected:{c['id']}:{status}:{page}", style="danger"),
+        ])
+    else:
+        btns.append([
+            styled_button("🗑 Delete Confession", callback_data=f"adm:confdel:{c['id']}:{page}", style="danger"),
+        ])
     btns.append([
         styled_button("🔓 Unblock Conf" if blocked else "🛑 Block Conf", callback_data=f"adm:confblk:{c['sender_id']}:{0 if blocked else 1}:{status}:{page}", style=("success" if blocked else "danger")),
         styled_button("✉️ DM User", callback_data=f"adm:dmuser:{c['sender_id']}", style="primary"),
@@ -4059,9 +4138,49 @@ async def cb_admin_conf_act(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await q.answer()
         return
     _, _, new_status, cid_s, cur_status, page_s = q.data.split(":")
-    await db_set_confession_status(int(cid_s), new_status)
-    await q.answer("Approved!" if new_status == "approved" else "Rejected!")
+    cid = int(cid_s)
+    c = await db_get_confession(cid)
+    if new_status == "approved":
+        await db_set_confession_status(cid, "approved")
+        if c:
+            try:
+                await ctx.bot.send_message(
+                    chat_id=c["sender_id"],
+                    text=apply_premium_emojis(
+                        f"💖 <b>CONFESSION APPROVED!</b> 🌸\n{DIV}\n"
+                        f"<blockquote>✨ Your confession is now live <b>anonymously</b> on the Confession Wall! 💌</blockquote>"
+                    ),
+                    parse_mode=ParseMode.HTML,
+                )
+            except Exception:
+                pass
+        await q.answer("Approved & user notified!")
+    else:
+        await db_delete_confession(cid)
+        if c:
+            try:
+                await ctx.bot.send_message(
+                    chat_id=c["sender_id"],
+                    text=apply_premium_emojis(
+                        f"💌 <b>CONFESSION UPDATE</b>\n{DIV}\n"
+                        f"<blockquote>Your submitted confession could not be approved and was removed.</blockquote>"
+                    ),
+                    parse_mode=ParseMode.HTML,
+                )
+            except Exception:
+                pass
+        await q.answer("Rejected, deleted & user notified!")
     await _render_admin_conf(q, cur_status, int(page_s))
+
+async def cb_admin_conf_del(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not is_admin(q.from_user.id):
+        await q.answer()
+        return
+    _, _, cid_s, page_s = q.data.split(":")
+    await db_delete_confession(int(cid_s))
+    await q.answer("Approved confession deleted!")
+    await _render_admin_conf(q, "approved", int(page_s))
 
 async def cb_admin_conf_block(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
@@ -4073,6 +4192,28 @@ async def cb_admin_conf_block(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await db_set_conf_blocked(int(uid_s), flag)
     await q.answer("User blocked from confessions!" if flag else "User unblocked!")
     await _render_admin_conf(q, cur_status, int(page_s))
+
+# ─── ADMIN USER MANAGEMENT HUB (3-IN-1) ───────────────────────────────────
+
+async def cb_admin_umgmt(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    if not is_admin(q.from_user.id):
+        return
+    _clear_awaits(ctx)
+    uids = await db_all_user_ids()
+    await safe_edit(
+        q.message,
+        f"👥 <b>USER MANAGEMENT</b>\n{DIV}\n"
+        f"<blockquote>📊 Registered users: <b>{len(uids)}</b>\n"
+        f"Choose an action below:</blockquote>",
+        reply_markup=InlineKeyboardMarkup([
+            [styled_button("👥 Manage Users (Grant / Revoke / Ban)", callback_data="adm:users:0", style="primary")],
+            [styled_button("📢 Broadcast Message to All", callback_data="adm:broadcast", style="success")],
+            [styled_button("✉️ Message a Specific User", callback_data="adm:dm", style="primary")],
+            [styled_button("↩️ Admin Panel", callback_data="admin_home", style="danger")],
+        ]),
+    )
 
 # ─── ADMIN CUSTOM DIRECT MESSAGE ───────────────────────────────────────────
 
@@ -4662,6 +4803,7 @@ def main():
     app.add_handler(CallbackQueryHandler(cb_admin_setlimit, pattern="^adm:setlimit$"))
     app.add_handler(CallbackQueryHandler(cb_admin_users, pattern="^adm:users:"))
     app.add_handler(CallbackQueryHandler(cb_admin_user_grant, pattern="^adm:grant:"))
+    app.add_handler(CallbackQueryHandler(cb_admin_user_gift, pattern="^adm:gift:"))
     app.add_handler(CallbackQueryHandler(cb_admin_user_ban, pattern="^adm:ban:"))
     app.add_handler(CallbackQueryHandler(cb_admin_toggle_free, pattern="^adm:toggle_free$"))
     app.add_handler(CallbackQueryHandler(cb_admin_audit, pattern="^adm:audit$"))
@@ -4672,7 +4814,9 @@ def main():
     app.add_handler(CallbackQueryHandler(cb_conf_read, pattern="^conf:read:"))
     app.add_handler(CallbackQueryHandler(cb_admin_conf, pattern="^adm:conf:"))
     app.add_handler(CallbackQueryHandler(cb_admin_conf_act, pattern="^adm:confact:"))
+    app.add_handler(CallbackQueryHandler(cb_admin_conf_del, pattern="^adm:confdel:"))
     app.add_handler(CallbackQueryHandler(cb_admin_conf_block, pattern="^adm:confblk:"))
+    app.add_handler(CallbackQueryHandler(cb_admin_umgmt, pattern="^adm:umgmt$"))
     app.add_handler(CallbackQueryHandler(cb_admin_dm, pattern="^adm:dm$"))
     app.add_handler(CallbackQueryHandler(cb_admin_dm_pick, pattern="^adm:dmpick:"))
     app.add_handler(CallbackQueryHandler(cb_admin_dm_user, pattern="^adm:dmuser:"))
